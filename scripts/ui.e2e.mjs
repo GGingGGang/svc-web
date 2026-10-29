@@ -6,7 +6,7 @@ const tokens = { access_token: "test-access", refresh_token: "test-refresh", exp
 // No account or schedule is written to a real service by these browser checks.
 async function mockApi(page) {
   await page.clock.install({ time: new Date("2030-06-01T00:00:00Z") });
-  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
+  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -21,7 +21,8 @@ async function mockApi(page) {
     }
     if (url.origin !== apiOrigin) return route.abort();
     const method = request.method();
-    const body = request.postDataJSON();
+    let body;
+    try { body = request.postDataJSON(); } catch { body = null; }
     state.calls.push({ path: url.pathname, method, body, headers: request.headers(), query: url.search });
     if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': request.headers().origin, 'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Authorization,Content-Type,Idempotency-Key,X-Gemini-Key,X-Deletion-Receipt' } });
     if (url.pathname.endsWith("/login")) {
@@ -54,13 +55,17 @@ async function mockApi(page) {
     if (url.pathname === "/v1/notify/preferences/notifications" && method === "PUT") return route.fulfill({ status: 200, json: { ...body, timezone: "Asia/Seoul" } });
     if (url.pathname === "/v1/notify/preferences/notifications" && method === "GET") return route.fulfill({ status: 200, json: { quiet_hours: null, timezone: "Asia/Seoul" } });
     if (url.pathname === "/v1/notify/notifications/test" && method === "POST") return route.fulfill({ status: 202, json: { notification_id: "test-1", status: "pending" } });
-    if (url.pathname === "/v1/notify/notifications") return route.fulfill({ status: 200, json: { notifications: [] } });
+    if (url.pathname === "/v1/notify/notifications") return route.fulfill({ status: state.notificationHistoryStatus, json: state.notificationHistoryStatus === 200 ? { notifications: [] } : { error: "history_incomplete" } });
     if (url.pathname === "/v1/core/schedules/extract") {
 
       const candidates = state.extractCandidates;
       if (state.extractGate) await state.extractGate;
-      return route.fulfill({ status: state.extractStatus, headers: { "Access-Control-Allow-Origin": request.headers().origin, "Access-Control-Expose-Headers": "X-Request-ID" }, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
+      return route.fulfill({ status: state.extractStatus, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
     }
+    if (url.pathname === "/v1/core/schedules/recurrence/preview" && method === "POST") return route.fulfill({ status: 200, json: { occurrences: [{ index: 1, start_at: body.local_start_at, end_at: body.local_end_at }, { index: 2, start_at: "2030-06-16T09:00:00", end_at: "2030-06-16T10:00:00" }], skipped: [{ local_date: "2030-07-31", reason: "month_day_missing" }] } });
+    if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") return route.fulfill({ status: 200, json: { preview_id: "preview-1", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true, events: [{ item_id: "event-1", title: "Imported", start_at: "2030-06-15T09:00:00Z", issues: [], possible_duplicates: ["existing-1"] }] } });
+    if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") return route.fulfill({ status: 201, json: { schedules: [{ id: "imported-1", title: "Imported" }] } });
+    if (url.pathname === "/v1/core/schedules.ics" && method === "GET") return route.fulfill({ status: 200, contentType: "text/calendar; charset=utf-8", body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" });
     if (url.pathname.includes("/reminders") && method === "POST") {
       if (state.reminderGate) await state.reminderGate;
       if (state.reminderStatus === 201) state.reminders.push({ id: "test-reminder", ...body });
@@ -92,6 +97,19 @@ async function mockApi(page) {
         if (state.saveResponseLost) { state.saveResponseLost = false; return route.abort("failed"); }
         return route.fulfill({ status: 201, json: schedule });
       }
+    }
+    if (url.pathname === "/v1/core/schedules/bulk-delete" && method === "POST") {
+      if (body.ids.some((id) => !state.schedules.some((schedule) => schedule.id === id))) return route.fulfill({ status: 404, json: { error: "not_found" } });
+      state.schedules = state.schedules.filter((schedule) => !body.ids.includes(schedule.id));
+      return route.fulfill({ status: 204 });
+    }
+    if (method === "POST" && url.pathname.match(/^\/v1\/core\/schedules\/[^/]+\/clone$/)) {
+      const sourceId = url.pathname.split("/").at(-2);
+      const source = state.schedules.find((schedule) => schedule.id === sourceId);
+      if (!source) return route.fulfill({ status: 404, json: { error: "not_found" } });
+      const created = { ...source, ...body, id: `clone-${source.id}`, revision: 1, reminders: (source.reminders || []).filter((reminder) => reminder.channel === "telegram" && reminder.verified) };
+      state.schedules.push(created);
+      return route.fulfill({ status: 201, json: created, headers: { ETag: '"1"' } });
     }
     if (method === "GET" && url.pathname.startsWith("/v1/core/schedules/")) {
       if (state.detailGate) await state.detailGate;
@@ -394,6 +412,143 @@ test("schedule deletion confirms the title and waits for the server", async ({ p
   expect(deletes[1].headers["idempotency-key"]).toBe(deletes[0].headers["idempotency-key"]);
   await navigate(page, "dashboard");
   await expect(page.locator("[data-view]")).not.toContainText("프로젝트 회고");
+});
+
+test("bulk deletion submits selected IDs as one atomic request", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = [
+    { id: "bulk-a", title: "First", start_at: "2030-06-15T09:00:00Z", status: "confirmed", revision: 1 },
+    { id: "bulk-b", title: "Second", start_at: "2030-06-16T09:00:00Z", status: "confirmed", revision: 1 },
+  ];
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator('[data-select-schedule="bulk-a"]').check();
+  await page.locator('[data-select-schedule="bulk-b"]').check();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("[data-delete-selected]").click();
+  await expect(page.locator("[data-view]")).not.toContainText("First");
+  const request = state.calls.find((call) => call.path === "/v1/core/schedules/bulk-delete");
+  expect(request.method).toBe("POST");
+  expect(request.body.ids.sort()).toEqual(["bulk-a", "bulk-b"]);
+  expect(request.headers["idempotency-key"]).toBeTruthy();
+  expect(state.schedules).toHaveLength(0);
+});
+
+test("deleting a recurring occurrence can apply only to it or later occurrences with revision", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = [{ id: "series-2", title: "Weekly", start_at: "2030-06-15T09:00:00Z", status: "confirmed", revision: 4, series_id: "series", occurrence_index: 2, recurrence: { frequency: "WEEKLY", count: 3 } }];
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator('[data-series-delete-scope="series-2"]').selectOption("following");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator('[data-delete-id="series-2"]').click();
+  const request = state.calls.findLast((call) => call.method === "DELETE" && call.path.includes("series-2"));
+  expect(request.query).toBe("?scope=following");
+  expect(request.headers["if-match"]).toBe('"4"');
+});
+
+test("clone creates a new schedule through the clone API with a new operation key", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = [{ id: "source", title: "Original", start_at: "2030-06-15T09:00:00Z", end_at: null, status: "confirmed", revision: 3, reminders: [{ id: "old", channel: "email", minutes_before: 10 }] }];
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator('[data-detail-id="source"]').click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("[data-clone-schedule]").click();
+  await expect.poll(() => state.schedules.some((schedule) => schedule.id === "clone-source")).toBe(true);
+  const request = state.calls.find((call) => call.path === "/v1/core/schedules/source/clone");
+  expect(request.method).toBe("POST");
+  expect(request.body).toEqual({});
+  expect(request.headers["idempotency-key"]).toBeTruthy();
+  expect(state.schedules.find((schedule) => schedule.id === "clone-source").reminders).toEqual([]);
+});
+
+test("recurrence preview sends bounded rule and renders skipped local dates", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "create");
+  const form = page.locator("[data-schedule-form]");
+  await form.locator('[name="title"]').fill("Weekly meeting");
+  await form.locator('[name="start_at"]').fill("2030-06-15T09:00");
+  await form.locator('[name="end_at"]').fill("2030-06-15T10:00");
+  await form.locator('[name="recurrence_frequency"]').selectOption("WEEKLY");
+  await form.locator('[name="recurrence_count"]').fill("2");
+  await form.locator("[data-preview-recurrence]").click();
+  await expect(form).toContainText("2030-07-31");
+  const request = state.calls.find((call) => call.path.endsWith("/recurrence/preview"));
+  expect(request.body.recurrence).toEqual({ frequency: "WEEKLY", interval: 1, count: 2 });
+});
+
+test("possible duplicate AI candidate requires explicit confirmation", async ({ page }) => {
+  const state = await mockApi(page);
+  state.extractCandidates = [{ title: "Overlap", start_at: "2030-06-15T09:00:00Z", end_at: null, all_day: false, issues: ["possible_duplicate"] }];
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "extract");
+  await page.locator("[data-extract-form] [name=text]").fill("Overlap");
+  await page.locator("[data-extract-form] [name=api_key]").fill("private-test-key");
+  await page.locator("[data-extract-form] button[type=submit]").click();
+  await expect.poll(() => state.calls.some((call) => call.path.endsWith("/extract"))).toBe(true);
+  await expect(page.locator("[data-candidate]")).toHaveCount(1);
+  await expect(page.locator("[data-candidate]")).toContainText("겹치는 기존 일정");
+  await page.locator("[data-candidates-form] button[type=submit]").click();
+  expect(state.schedules).toHaveLength(0);
+  await page.locator('[data-candidate] [name="confirmed"]').check();
+  await page.locator("[data-candidates-form] button[type=submit]").click();
+  await expect(page.locator("[data-candidate]")).toContainText("저장됨");
+  expect(state.schedules).toHaveLength(1);
+});
+
+test("iCalendar import previews before selected events are confirmed", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator("[data-ics-file]").setInputFiles({ name: "events.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\\r\\nEND:VCALENDAR\\r\\n") });
+  await expect(page.locator("[data-ics-confirm]")).toBeVisible();
+  await expect(page.locator("[data-view]")).toContainText("이미 가져온 기록");
+  await expect(page.locator("[data-view]")).toContainText("possible_duplicate");
+  const preview = state.calls.find((call) => call.path.endsWith("/import/preview"));
+  expect(preview.method).toBe("POST");
+  expect(preview.headers["content-type"]).toContain("multipart/form-data");
+  await page.locator("[data-ics-confirm]").click();
+  const confirm = state.calls.find((call) => call.path.endsWith("/import/confirm"));
+  expect(confirm.body).toEqual({ preview_id: "preview-1", item_ids: ["event-1"] });
+  expect(confirm.headers["idempotency-key"]).toBeTruthy();
+});
+
+test("notification history failure does not disable channels and upcoming range is bounded", async ({ page }) => {
+  const state = await mockApi(page);
+  state.notificationHistoryStatus = 503;
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await expect(page.locator("[data-connect-telegram]")).toBeEnabled();
+  await expect(page.locator("[data-view]")).toContainText("알림 기록 일부를 확인할 수 없습니다");
+  await page.locator('[data-history-window="upcoming"]').click();
+  const request = state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1);
+  const params = new URLSearchParams(request.query);
+  expect(new Date(params.get("to")).getTime() - new Date(params.get("from")).getTime()).toBe(30 * 86400000);
+  expect(Date.parse(params.get("from"))).toBeGreaterThan(Date.parse("2030-06-01T00:00:00Z"));
+});
+
+test("iCalendar export requests current bounded window and downloads calendar data", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const downloadPromise = page.waitForEvent("download");
+  await page.locator("[data-ics-export]").click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toMatch(/^schedules-2030-06-01-2030-08-30\.ics$/);
+  const request = state.calls.find((call) => call.path === "/v1/core/schedules.ics");
+  expect(request.headers.accept).toBe("text/calendar");
+  const range = new URLSearchParams(request.query);
+  expect(new Date(range.get("to")).getTime() - new Date(range.get("from")).getTime()).toBe(90 * 86400000);
 });
 
 test("core schedule actions work by keyboard and detail returns focus", async ({ page }) => {
@@ -981,7 +1136,7 @@ test("logout discards a late delete response", async ({ page }) => {
 
 test("schedule period uses an inclusive local end date and keeps dashboard data", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "기간 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed", source: "manual" }];
+  state.schedules = [{ id: "future", title: "기간 일정", start_at: "2030-01-01T09:00:00Z", status: "confirmed", source: "manual" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");

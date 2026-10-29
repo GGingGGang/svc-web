@@ -248,7 +248,7 @@ export class ScheduleClient {
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${accessToken}`,
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
         ...options.headers,
       },
     });
@@ -321,6 +321,10 @@ export class ScheduleClient {
     });
   }
 
+  previewRecurrence(schedule) {
+    return this.request("/recurrence/preview", { method: "POST", body: JSON.stringify(schedule) });
+  }
+
   update(id, changes, idempotencyKey, revision) {
     return this.request(`/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -329,11 +333,45 @@ export class ScheduleClient {
     });
   }
 
+  deleteSeriesOccurrence(id, idempotencyKey, revision, scope = "this") {
+    return this.request(`/${encodeURIComponent(id)}?scope=${encodeURIComponent(scope)}`, { method: "DELETE", headers: { "Idempotency-Key": idempotencyKey, ...(Number.isInteger(revision) ? { "If-Match": `"${revision}"` } : {}) } });
+  }
+
+  async exportICS({ from, to }) {
+    const token = this.authClient?.getAccessToken();
+    const sessionVersion = this.authClient?.sessionVersion;
+    if (!token) throw new Error("Sign in is required to export schedules.");
+    const url = `${this.config.scheduleBasePath.replace(/\/+$/, "")}/schedules.ics?${new URLSearchParams({ from, to })}`;
+    let response = await this.fetchImpl(url, { headers: { Accept: "text/calendar", Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15000) });
+    if (response.status === 401 && this.authClient?.hasSession?.() && this.authClient.sessionVersion === sessionVersion) { await this.authClient.refresh(); const renewed = this.authClient.getAccessToken(); if (renewed && this.authClient.sessionVersion === sessionVersion) response = await this.fetchImpl(url, { headers: { Accept: "text/calendar", Authorization: `Bearer ${renewed}` }, signal: AbortSignal.timeout(15000) }); }
+    if (this.authClient?.sessionVersion !== sessionVersion) throw new Error("The active session changed before export finished.");
+    if (!response.ok) throw Object.assign(new Error(`Schedule export failed (HTTP ${response.status})`), { status: response.status, code: (await safeJson(response)).error, requestId: responseRequestId(response) });
+    return response.text();
+  }
+
+  importPreview(file) {
+    const form = new FormData();
+    form.set("file", file);
+    return this.request("/import/preview", { method: "POST", body: form });
+  }
+
+  confirmImport(previewId, itemIds, idempotencyKey) {
+    return this.request("/import/confirm", { method: "POST", body: JSON.stringify({ preview_id: previewId, item_ids: itemIds }), headers: { "Idempotency-Key": idempotencyKey } });
+  }
+
   delete(id, idempotencyKey) {
     return this.request(`/${encodeURIComponent(id)}`, {
       method: "DELETE",
       ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}),
     });
+  }
+
+  deleteMany(ids, idempotencyKey) {
+    return this.request("/bulk-delete", { method: "POST", body: JSON.stringify({ ids }), headers: { "Idempotency-Key": idempotencyKey } });
+  }
+
+  clone(id, overrides = {}, idempotencyKey) {
+    return this.request(`/${encodeURIComponent(id)}/clone`, { method: "POST", body: JSON.stringify(overrides), ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}) });
   }
 }
 
@@ -354,7 +392,7 @@ export class NotifyClient {
       const refreshed = this.authClient.getAccessToken();
       if (refreshed && this.authClient.sessionVersion === version) response = await send(refreshed);
     }
-    if (!response.ok) { const error = new Error(`알림 설정 요청이 실패했습니다. (HTTP ${response.status})`); error.status = response.status; throw error; }
+    if (!response.ok) { const payload = await safeJson(response); const error = new Error(`\uC54C\uB9BC \uC694\uCCAD\uC774 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4. (HTTP ${response.status})`); error.status = response.status; if (typeof payload?.error === "string") error.code = payload.error; throw error; }
     return response.status === 204 ? null : safeJson(response);
   }
   listChannels() { return this.request("/channels"); }
