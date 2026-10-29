@@ -6,7 +6,7 @@ const tokens = { access_token: "test-access", refresh_token: "test-refresh", exp
 // No account or schedule is written to a real service by these browser checks.
 async function mockApi(page) {
   await page.clock.install({ time: new Date("2030-06-01T00:00:00Z") });
-  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, icsPreviewStatus: 201, icsConfirmStatus: 201, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
+  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, notifyCapabilitiesStatus: 200, notifyChannelsStatus: 200, icsPreviewStatus: 201, icsConfirmStatus: 201, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -47,8 +47,8 @@ async function mockApi(page) {
     if (url.pathname === "/v1/auth/sessions/revoke-others" && method === "POST") return route.fulfill({ status: 204 });
     if (url.pathname.startsWith("/v1/auth/sessions/") && method === "DELETE") { if (state.sessionDeleteGate) await state.sessionDeleteGate; state.sessions = state.sessions.filter((session) => session.family_id !== decodeURIComponent(url.pathname.split("/").at(-1))); return route.fulfill({ status: 204 }); }
     if (url.pathname === "/v1/core/status") return route.fulfill({ status: state.serviceStatus.schedules === "unavailable" ? 503 : 200, json: state.serviceStatus });
-    if (url.pathname === "/v1/notify/capabilities") return route.fulfill({ status: 200, json: { delivery_enabled: true, channels: { telegram: { configured: true, available: true } } } });
-    if (url.pathname === "/v1/notify/channels" && method === "GET") return route.fulfill({ status: 200, json: { channels: state.notifyChannels, available: true } });
+    if (url.pathname === "/v1/notify/capabilities") return route.fulfill({ status: state.notifyCapabilitiesStatus, json: state.notifyCapabilitiesStatus === 200 ? { delivery_enabled: true, channels: { telegram: { configured: true, available: true } } } : { error: "notify_unavailable" } });
+    if (url.pathname === "/v1/notify/channels" && method === "GET") return route.fulfill({ status: state.notifyChannelsStatus, json: state.notifyChannelsStatus === 200 ? { channels: state.notifyChannels, available: true } : { error: "notify_unavailable" } });
     if (url.pathname === "/v1/notify/channels/telegram/connect" && method === "POST") return route.fulfill({ status: 200, json: { channel_id: "channel-1", verification_url: "https://t.me/test_bot?start=one-time", expires_at: "2030-06-01T01:00:00Z" } });
     if (url.pathname.startsWith("/v1/notify/channels/") && url.pathname.endsWith("/consent") && method === "PATCH") { const channel = state.notifyChannels.find((item) => item.id === url.pathname.split("/")[4]); if (channel) channel.consent = body.enabled; return route.fulfill({ status: 200, json: { id: channel?.id, consent: body.enabled, consented_at: "2030-06-01T00:00:00Z" } }); }
     if (url.pathname.startsWith("/v1/notify/channels/") && method === "DELETE") { state.notifyChannels = state.notifyChannels.filter((item) => item.id !== url.pathname.split("/").at(-1)); return route.fulfill({ status: 204 }); }
@@ -68,6 +68,8 @@ async function mockApi(page) {
     if (url.pathname === "/v1/core/schedules.ics" && method === "GET") return route.fulfill({ status: 200, contentType: "text/calendar; charset=utf-8", body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" });
     if (url.pathname.includes("/reminders") && method === "POST") {
       if (state.reminderGate) await state.reminderGate;
+      const telegramReady = state.notifyCapabilitiesStatus === 200 && state.notifyChannelsStatus === 200 && state.notifyChannels.some((channel) => channel.channel === "telegram" && channel.verified && channel.consent);
+      if (body.channel !== "telegram" || !telegramReady) return route.fulfill({ status: 403, json: { error: "reminder_channel_unavailable" } });
       if (state.reminderStatus === 201) state.reminders.push({ id: "test-reminder", ...body });
       return route.fulfill({ status: state.reminderStatus, json: state.reminderStatus === 201 ? { id: "test-reminder" } : { error: "inaccessible" } });
     }
@@ -133,6 +135,10 @@ async function mockApi(page) {
     return route.fulfill({ status: 404, json: { error: "unexpected_test_request" } });
   });
   return state;
+}
+
+function enableTelegramReminder(state) {
+  state.notifyChannels.push({ id: "channel-1", channel: "telegram", verified: true, consent: true, connected_at: "2030-06-01T00:00:00Z", masked_destination: "@sample" });
 }
 
 async function login(page, email = "browser@example.test") {
@@ -1029,6 +1035,7 @@ test("AI with no configured key is disabled until a private key is entered", asy
 
 test("manual schedule keeps optional time fields and verifies the saved detail", async ({ page }) => {
   const state = await mockApi(page);
+  enableTelegramReminder(state);
   await page.goto("/");
   await login(page);
   await navigate(page, "create");
@@ -1041,15 +1048,35 @@ test("manual schedule keeps optional time fields and verifies the saved detail",
   await form.locator("button[type=submit]").click();
   await expect(page).toHaveURL(/#schedules$/);
   const create = state.calls.find((call) => call.method === "POST" && call.path.endsWith("/schedules"));
-  expect(create.body).toMatchObject({ all_day: true, reminders: [{ minutes_before: 10, channel: "none" }] });
+  expect(create.body).toMatchObject({ all_day: true, start_date: "2030-06-15", end_date: "2030-06-16", reminders: [{ minutes_before: 10, channel: "telegram" }] });
   expect(state.calls.some((call) => call.method === "GET" && call.path.endsWith("/schedules/test-schedule"))).toBe(true);
   await page.locator("[data-detail-id]").click();
   await expect(page.locator("dialog")).toContainText("종일 행사");
   await page.locator("[data-close-detail]").click();
 });
 
-test("past schedule can be recorded without promising a new reminder delivery", async ({ page }) => {
+test("ICS all-day detail keeps date-only values and blocks reminders when Telegram is unavailable", async ({ page }) => {
   const state = await mockApi(page);
+  state.schedules = [{ id: "imported-all-day", title: "Imported holiday", start_at: "2030-06-14T15:00:00Z", end_at: "2030-06-15T15:00:00Z", start_date: "2030-06-15", end_date: "2030-06-16", timezone: "Pacific/Auckland", all_day: true, source: "ics", status: "confirmed" }];
+  state.notifyCapabilitiesStatus = 503;
+  state.notifyChannelsStatus = 503;
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator('[data-detail-id="imported-all-day"]').click();
+  const detail = page.locator("dialog");
+  await expect(detail).toContainText("2030-06-15");
+  await expect(detail).toContainText("2030-06-16");
+  await expect(detail).toContainText("iCalendar");
+  await expect(detail.locator("[data-all-day-reminder-basis]")).toContainText("09:00");
+  await expect(detail.locator("[data-add-reminder]")).toHaveCount(0);
+  expect(state.calls.some((call) => call.method === "POST" && call.path.endsWith("/reminders"))).toBe(false);
+});
+
+test("past schedule can be recorded without reminders while notify is unavailable", async ({ page }) => {
+  const state = await mockApi(page);
+  state.notifyCapabilitiesStatus = 503;
+  state.notifyChannelsStatus = 503;
   await page.goto("/");
   await login(page);
   await navigate(page, "create");
@@ -1057,12 +1084,13 @@ test("past schedule can be recorded without promising a new reminder delivery", 
   await expect(page.locator("[data-view]")).toContainText("DST가 겹치는 시각은 첫 번째 또는 두 번째 시각을 선택하세요");
   await form.locator("[name=title]").fill("지난 기록");
   await form.locator("[name=start_at]").fill("2030-05-31T09:00");
-  await form.locator("[name=reminder_minutes]").fill("10");
+  await expect(form.locator("[name=reminder_minutes]")).toBeDisabled();
   await form.locator("button[type=submit]").click();
   await expect(page).toHaveURL(/#schedules$/);
   const create = state.calls.find((call) => call.method === "POST" && call.path === "/v1/core/schedules");
   expect(create.body.local_start_at).toBe("2030-05-31T09:00:00");
-  expect(create.body.reminders).toEqual([{ minutes_before: 10, channel: "none" }]);
+  expect(create.body.reminders).toBeUndefined();
+  expect(state.calls.some((call) => call.path.includes("/reminders") && call.method === "POST")).toBe(false);
   await page.locator("[data-toggle-past]").click();
   await expect(page.locator("[data-view]")).toContainText("지난 기록");
 });
@@ -1101,6 +1129,7 @@ test("inaccessible detail removes private list content", async ({ page }) => {
 
 test("deleted detail closes when a reminder action returns 404", async ({ page }) => {
   const state = await mockApi(page);
+  enableTelegramReminder(state);
   state.reminderStatus = 404;
   state.schedules = [{ id: "removed", title: "삭제된 비공개 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   await page.goto("/");
@@ -1116,6 +1145,7 @@ test("deleted detail closes when a reminder action returns 404", async ({ page }
 
 test("reminder action shows progress and restores its button after failure", async ({ page }) => {
   const state = await mockApi(page);
+  enableTelegramReminder(state);
   state.schedules = [{ id: "reminder", title: "리마인더 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   state.reminderStatus = 503;
   let releaseReminder;

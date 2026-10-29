@@ -228,13 +228,13 @@ function scheduleChangesFromForm(form, values) {
   };
 }
 
-function createView(draft = {}, editing = false) {
+function createView(draft = {}, editing = false, reminderState = { ready: false, message: "" }) {
   const now =
     draft.start_at ||
     new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
       .toISOString()
       .slice(0, 16);
-  return `<div class="page-heading"><div><h1>${editing ? "일정 수정" : "일정 만들기"}</h1><p>현지 시각과 IANA 시간대로 저장합니다. DST가 겹치는 시각은 첫 번째 또는 두 번째 시각을 선택하세요.</p></div></div><form class="card form-card" data-schedule-form novalidate><div class="form-grid"><label class="field"><span>제목</span><input class="input" name="title" maxlength="255" required placeholder="팀 회의" value="${escapeHtml(draft.title || "")}"></label><label class="field"><span>시작 시간 (현지 시간)</span><input class="input" name="start_at" type="datetime-local" required value="${escapeHtml(now)}"></label><label class="field"><span>시간대 (IANA)</span><input class="input" name="timezone" maxlength="64" required value="${escapeHtml(draft.timezone || getBrowserTimezone())}"></label><label class="field"><span>시작 시간 중복 선택 (DST)</span><select class="select" name="start_fold"><option value="">자동</option><option value="earlier" ${draft.start_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.start_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>종료 시간 (종일 일정은 종료일, 다음 날을 입력하면 그 날짜까지)</span><input class="input" name="end_at" type="datetime-local" value="${escapeHtml(draft.end_at || "")}"></label><label class="field"><span>종료 시간 중복 선택 (DST)</span><select class="select" name="end_fold"><option value="">자동</option><option value="earlier" ${draft.end_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.end_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>장소</span><input class="input" name="location" maxlength="255" placeholder="온라인 또는 장소" value="${escapeHtml(draft.location || "")}"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="confirmed" ${draft.status === "tentative" || draft.status === "cancelled" ? "" : "selected"}>확정</option><option value="tentative" ${draft.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${draft.status === "cancelled" ? "selected" : ""}>취소</option></select></label><label class="field"><span>종일</span><input type="checkbox" name="all_day" ${draft.all_day ? "checked" : ""}></label>${editing ? (draft.recurrence || draft.series_id ? `<fieldset class="form-card span-2"><legend>&#51068;&#51221; &#48152;&#48373;</legend><p>&#49688;&#51221;&#54624; &#48276;&#50948;&#47484; &#49440;&#53469;&#54616;&#49464;&#50836;.</p><label class="field"><span>&#49688;&#51221; &#48276;&#50948;</span><select class="select" name="recurrence_scope"><option value="this" ${draft.recurrence_scope === "following" ? "" : "selected"}>&#51060; &#51068;&#51221;&#47564;</option><option value="following" ${draft.recurrence_scope === "following" ? "selected" : ""}>&#51060; &#51068;&#51221;&#44284; &#51060;&#54980; &#51068;&#51221;</option></select></label></fieldset>` : "") : recurrenceControls(draft)}${editing ? "" : `<label class="field"><span>리마인더 (분 전, 선택)</span><input class="input" name="reminder_minutes" type="number" min="0" max="10080" value="${escapeHtml(draft.reminder_minutes || "")}" placeholder="없음"></label>`}<label class="field span-2"><span>설명</span><textarea class="textarea" name="description" maxlength="10000" placeholder="선택 사항">${escapeHtml(draft.description || "")}</textarea></label></div><div class="form-actions"><a class="btn btn-secondary" href="#schedules">취소</a><span class="spacer"></span><button type="submit" class="btn btn-primary">일정 저장</button></div></form>`;
+  return `<div class="page-heading"><div><h1>${editing ? "일정 수정" : "일정 만들기"}</h1><p>현지 시각과 IANA 시간대로 저장합니다. DST가 겹치는 시각은 첫 번째 또는 두 번째 시각을 선택하세요.</p></div></div><form class="card form-card" data-schedule-form novalidate><div class="form-grid"><label class="field"><span>제목</span><input class="input" name="title" maxlength="255" required placeholder="팀 회의" value="${escapeHtml(draft.title || "")}"></label><label class="field"><span>시작 시간 (현지 시간)</span><input class="input" name="start_at" type="datetime-local" required value="${escapeHtml(now)}"></label><label class="field"><span>시간대 (IANA)</span><input class="input" name="timezone" maxlength="64" required value="${escapeHtml(draft.timezone || getBrowserTimezone())}"></label><label class="field"><span>시작 시간 중복 선택 (DST)</span><select class="select" name="start_fold"><option value="">자동</option><option value="earlier" ${draft.start_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.start_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>종료 시간 (종일 일정은 종료일, 다음 날을 입력하면 그 날짜까지)</span><input class="input" name="end_at" type="datetime-local" value="${escapeHtml(draft.end_at || "")}"></label><label class="field"><span>종료 시간 중복 선택 (DST)</span><select class="select" name="end_fold"><option value="">자동</option><option value="earlier" ${draft.end_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.end_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>장소</span><input class="input" name="location" maxlength="255" placeholder="온라인 또는 장소" value="${escapeHtml(draft.location || "")}"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="confirmed" ${draft.status === "tentative" || draft.status === "cancelled" ? "" : "selected"}>확정</option><option value="tentative" ${draft.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${draft.status === "cancelled" ? "selected" : ""}>취소</option></select></label><label class="field"><span>종일</span><input type="checkbox" name="all_day" ${draft.all_day ? "checked" : ""}></label>${editing ? (draft.recurrence || draft.series_id ? `<fieldset class="form-card span-2"><legend>&#51068;&#51221; &#48152;&#48373;</legend><p>&#49688;&#51221;&#54624; &#48276;&#50948;&#47484; &#49440;&#53469;&#54616;&#49464;&#50836;.</p><label class="field"><span>&#49688;&#51221; &#48276;&#50948;</span><select class="select" name="recurrence_scope"><option value="this" ${draft.recurrence_scope === "following" ? "" : "selected"}>&#51060; &#51068;&#51221;&#47564;</option><option value="following" ${draft.recurrence_scope === "following" ? "selected" : ""}>&#51060; &#51068;&#51221;&#44284; &#51060;&#54980; &#51068;&#51221;</option></select></label></fieldset>` : "") : recurrenceControls(draft)}${editing ? "" : `<label class="field"><span>\uB9AC\uB9C8\uC778\uB354 (\uBD84 \uC804, \uC120\uD0DD; Telegram \uC5F0\uACB0\u00B7\uC778\uC99D\u00B7\uB3D9\uC758 \uD544\uC694)</span><input class="input" name="reminder_minutes" type="number" min="0" max="10080" value="${escapeHtml(draft.reminder_minutes || "")}" placeholder="\uC5C6\uC74C" ${reminderState.ready ? "" : "disabled"}></label><p class="field-hint" data-reminder-status>${escapeHtml(reminderState.message)}</p>`}<label class="field span-2"><span>설명</span><textarea class="textarea" name="description" maxlength="10000" placeholder="선택 사항">${escapeHtml(draft.description || "")}</textarea></label></div><div class="form-actions"><a class="btn btn-secondary" href="#schedules">취소</a><span class="spacer"></span><button type="submit" class="btn btn-primary">일정 저장</button></div></form>`;
 }
 
 function candidateView(candidate, index) {
@@ -298,7 +298,7 @@ function init() {
   const view = document.querySelector("[data-view]");
   const toast = document.querySelector("[data-toast]");
   const state = { items: [], loading: false, error: "", showPast: false, page: 0, listRange: null, listNextCursor: null, calendarMode: "week", calendarDate: new Date(), calendarActive: false, period: null, periodItems: [], periodLoading: false, periodError: "", icsPreview: null, icsError: "", icsConfirmKey: null, selectedScheduleIds: new Set(), bulkDeleteOperation: null, cloneKeys: new Map(), draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null, deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null, formDirty: false, formBaseline: "", formRoute: "", lastHash: location.hash, sessions: [], sessionsLoading: false, sessionsError: "", account: null,
-    channels: [], channelsLoading: false, channelsError: "", notifyCapabilities: null, telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(), notificationPrefs: null, notificationHistory: [], notificationHistoryLoading: false, notificationHistoryError: "", extract: { text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false, candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0 } };
+    channels: [], channelsLoading: false, channelsError: "", notifyCapabilities: null, reminderAvailabilityLoading: false, reminderAvailabilityAt: 0, reminderAvailabilityError: "", telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(), notificationPrefs: null, notificationHistory: [], notificationHistoryLoading: false, notificationHistoryError: "", extract: { text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false, candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0 } };
   const titles = {
     extract: ["AI", "일정 추출"],
     settings: ["ACCOUNT", "설정"],
@@ -439,6 +439,7 @@ function init() {
   };
   const render = () => {
     const route = currentRoute();
+    if (route === "create" && Date.now() - state.reminderAvailabilityAt > 60000 && !state.reminderAvailabilityLoading) void refreshReminderAvailability();
     if (route === "edit" && !state.editingId) {
       location.hash = "#schedules";
       return;
@@ -458,7 +459,7 @@ function init() {
         : route === "schedules"
         ? schedulesView(state)
         : route === "create" || route === "edit"
-          ? createView(route === "edit" ? state.editDraft : state.draft, route === "edit")
+          ? createView(route === "edit" ? state.editDraft : state.draft, route === "edit", { ready: isTelegramReminderReady(), message: reminderAvailabilityMessage() })
         : dashboardView(state);
     if (route === "schedules") {
       view.querySelector("section.card")?.insertAdjacentHTML("afterbegin", `<div class="form-actions" aria-label="iCalendar 가져오기 및 내보내기"><label class="field"><span>iCalendar 파일 (.ics, 최대 1 MiB)</span><input type="file" accept=".ics,text/calendar" data-ics-file></label><button class="btn btn-secondary" type="button" data-ics-export>선택 기간 내보내기</button></div>${state.icsError ? `<p class="alert error" role="alert">${escapeHtml(state.icsError)}</p>` : ""}${state.icsPreview ? `<fieldset class="card"><legend>가져올 일정 미리보기 (${state.icsPreview.events?.length || 0}개)</legend>${(state.icsPreview.events || []).map((item) => `<label class="field"><input type="checkbox" data-ics-item="${escapeHtml(item.item_id)}" checked> ${escapeHtml(item.title || "제목 없음")} · ${escapeHtml(item.start_at || item.start_date || "")} ${item.issues?.length ? `· ${escapeHtml(item.issues.join(", "))}` : ""}</label>`).join("")}<button class="btn btn-primary" type="button" data-ics-confirm>선택 항목 가져오기</button></fieldset>` : ""}`);
@@ -613,6 +614,7 @@ function init() {
     };
     scheduleForm?.addEventListener("input", rememberScheduleDraft);
     scheduleForm?.addEventListener("change", rememberScheduleDraft);
+    if (route === "create" && Date.now() - state.reminderAvailabilityAt > 60000 && !state.reminderAvailabilityLoading) void refreshReminderAvailability();
   };
   let extractController;
   const extractSchedules = async (event) => {
@@ -768,6 +770,12 @@ function init() {
     state.items = [];
     state.account = null;
     state.sessions = [];
+    state.channels = [];
+    state.notifyCapabilities = null;
+    state.reminderAvailabilityLoading = false;
+    state.reminderAvailabilityAt = 0;
+    state.reminderAvailabilityError = "";
+    reminderAvailabilityPromise = null;
     displayTimezone = getBrowserTimezone();
     state.period = null;
     state.periodItems = [];
@@ -820,8 +828,11 @@ function init() {
     const dialog = document.createElement("dialog");
     detailDialog = dialog;
     dialog.className = "card form-card";
+    const detailSessionVersion = auth.sessionVersion;
+    const reminderRefresh = refreshReminderAvailability();
     const draw = () => {
-      dialog.innerHTML = `<h2>${escapeHtml(item.title)}</h2><p>표시 시간대: ${escapeHtml(displayTimezone)}<br>시작: ${escapeHtml(new Date(item.start_at).toLocaleString("ko-KR", { timeZone: displayTimezone }))}<br>종료: ${item.end_at ? escapeHtml(new Date(item.end_at).toLocaleString("ko-KR", { timeZone: displayTimezone })) : "없음"}<br>장소: ${escapeHtml(item.location || "없음")}<br>상태: ${escapeHtml(item.status)} · ${item.source === "ai" ? "AI 후보에서 확정" : "직접 입력"}</p><p>${escapeHtml(item.description || "설명 없음")}</p><h3>리마인더</h3><p>실제 발송은 비활성입니다. 저장된 예약만 표시합니다.</p><ul>${(item.reminders || []).map((reminder) => `<li>${reminder.minutes_before}분 전 · ${escapeHtml(reminder.channel)} <button type="button" class="btn btn-secondary" data-remove-reminder="${escapeHtml(reminder.id)}">제거</button></li>`).join("") || "<li>없음</li>"}</ul><form data-add-reminder><label class="field"><span>몇 분 전</span><input class="input" name="minutes_before" type="number" min="0" max="10080" value="10" required></label><label class="field"><span>채널</span><select class="select" name="channel"><option value="none">발송 비활성</option><option value="push">푸시 (발송 비활성)</option><option value="email">이메일 (발송 비활성)</option></select></label><button class="btn btn-secondary" type="submit">리마인더 추가</button></form><button class="btn btn-secondary" type="button" data-clone-schedule>새 일정으로 복제</button> <button class="btn btn-secondary" type="button" data-close-detail>닫기</button>`;
+      dialog.innerHTML = `<h2>${escapeHtml(item.title)}</h2><p>표시 시간대: ${escapeHtml(displayTimezone)}<br>${item.all_day ? `\uC885\uC77C: ${escapeHtml(item.start_date || "")} ~ ${escapeHtml(item.end_date || "")} (\uC885\uB8CC\uC77C \uBBF8\uD3EC\uD568)` : `\uC2DC\uC791: ${escapeHtml(new Date(item.start_at).toLocaleString("ko-KR", { timeZone: displayTimezone }))}<br>\uC885\uB8CC: ${item.end_at ? escapeHtml(new Date(item.end_at).toLocaleString("ko-KR", { timeZone: displayTimezone })) : "없음"}`}<br>장소: ${escapeHtml(item.location || "없음")}<br>상태: ${escapeHtml(item.status)} · ${item.source === "ai" ? "AI \uD6C4\uBCF4\uC5D0\uC11C \uD655\uC815" : item.source === "ics" ? "iCalendar \uAC00\uC838\uC624\uAE30" : "\uC9C1\uC811 \uC785\uB825"}</p><p>${escapeHtml(item.description || "설명 없음")}</p><h3>리마인더</h3>${item.all_day ? `<p data-all-day-reminder-basis>\uC885\uC77C \uC77C\uC815 \uB9AC\uB9C8\uC778\uB354\uB294 \uD604\uC9C0 \uC2DC\uAC04 \uAE30\uC900 09:00\uC5D0 \uBC1C\uC1A1\uB429\uB2C8\uB2E4.</p>` : ""}<p>실제 발송은 비활성입니다. 저장된 예약만 표시합니다.</p><ul>${(item.reminders || []).map((reminder) => `<li>${reminder.minutes_before}분 전 · ${escapeHtml(reminder.channel)} <button type="button" class="btn btn-secondary" data-remove-reminder="${escapeHtml(reminder.id)}">제거</button></li>`).join("") || "<li>없음</li>"}</ul>${isTelegramReminderReady() ? `<form data-add-reminder><label class="field"><span>\uBA87 \uBD84 \uC804</span><input class="input" name="minutes_before" type="number" min="0" max="10080" value="10" required></label><p>Telegram</p><button class="btn btn-secondary" type="submit">\uB9AC\uB9C8\uC778\uB354 \uCD94\uAC00</button></form>` : `<p class="alert info" data-reminder-unavailable>${escapeHtml(reminderAvailabilityMessage())} <a href="#settings">\uC54C\uB9BC \uC124\uC815</a></p>`}<button class="btn btn-secondary" type="button" data-clone-schedule>새 일정으로 복제</button> <button class="btn btn-secondary" type="button" data-close-detail>닫기</button>`;
+      dialog.querySelector("h2")?.setAttribute("tabindex", "-1");
       dialog.querySelector("[data-clone-schedule]").addEventListener("click", async (event) => {
         const button = event.currentTarget;
         if (!confirm("새 일정으로 복제할까요? 기존 알림 전송 이력은 복사되지 않습니다.")) return;
@@ -845,14 +856,18 @@ function init() {
         }
       });
       dialog.querySelector("[data-close-detail]").addEventListener("click", () => dialog.close());
-      dialog.querySelector("[data-add-reminder]").addEventListener("submit", async (submit) => {
+      dialog.querySelector("[data-add-reminder]")?.addEventListener("submit", async (submit) => {
         submit.preventDefault();
-        const button = submit.currentTarget.querySelector("button[type=submit]");
+        const reminderForm = submit.currentTarget;
+        const button = reminderForm.querySelector("button[type=submit]");
+        const minutes_before = Number(reminderForm.elements.minutes_before.value);
         button.disabled = true;
         button.textContent = "추가 중…";
         try {
-          const minutes_before = Number(submit.currentTarget.elements.minutes_before.value);
-          await schedules.addReminder(id, { minutes_before, channel: submit.currentTarget.elements.channel.value });
+          const ready = await refreshReminderAvailability();
+          if (auth.sessionVersion !== sessionVersion || !dialog.isConnected) return;
+          if (!ready) { draw(); return; }
+          await schedules.addReminder(id, { minutes_before, channel: "telegram" });
           if (auth.sessionVersion !== sessionVersion || !dialog.isConnected) return;
           item = await schedules.get(id);
           if (auth.sessionVersion !== sessionVersion || !dialog.isConnected) return;
@@ -887,6 +902,15 @@ function init() {
     document.body.append(dialog);
     dialog.addEventListener("close", () => { dialog.remove(); if (detailDialog === dialog) detailDialog = null; if (!application.hidden && trigger.isConnected) trigger.focus(); });
     dialog.showModal();
+    const heading = dialog.querySelector("h2");
+    heading?.setAttribute("tabindex", "-1");
+    heading?.focus();
+    void reminderRefresh.then(() => {
+      if (detailSessionVersion !== auth.sessionVersion || !dialog.isConnected) return;
+      const hadFocus = dialog.contains(document.activeElement);
+      draw();
+      if (hadFocus) dialog.querySelector("h2")?.focus();
+    });
   };
   const loadPeriod = async (append = false) => {
     const period = state.period;
@@ -1003,6 +1027,40 @@ function init() {
     if (history.status === "fulfilled") state.notificationHistory = Array.isArray(history.value?.notifications) ? history.value.notifications : [];
     else state.notificationHistoryError = history.reason?.code === "history_incomplete" ? "\uC54C\uB9BC \uAE30\uB85D \uC77C\uBD80\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uB098\uC911\uC5D0 \uB2E4\uC2DC \uC2DC\uB3C4\uD558\uC138\uC694." : history.reason?.message || "\uC54C\uB9BC \uAE30\uB85D\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.";
     if (sessionVersion === auth.sessionVersion && !application.hidden) { state.channelsLoading = false; state.notificationHistoryLoading = false; if (currentRoute() === "settings") render(); }
+  };
+  const isTelegramReminderReady = () => !state.reminderAvailabilityLoading && Date.now() - state.reminderAvailabilityAt <= 60000 && state.notifyCapabilities?.delivery_enabled === true && state.notifyCapabilities?.channels?.telegram?.configured === true && state.notifyCapabilities?.channels?.telegram?.available === true && state.channels.some((channel) => channel.channel === "telegram" && channel.verified === true && channel.consent === true);
+  const reminderAvailabilityMessage = () => {
+    if (state.reminderAvailabilityLoading) return "\uC54C\uB9BC \uCC44\uB110 \uC5F0\uACB0 \uC0C1\uD0DC\uB97C \uD655\uC778\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4.";
+    if (state.reminderAvailabilityError) return "\uC54C\uB9BC \uC11C\uBE44\uC2A4\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uB9AC\uB9C8\uC778\uB354\uB97C \uC124\uC815\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC77C\uC815\uC740 \uB9CC\uB4E4 \uC218 \uC788\uC2B5\uB2C8\uB2E4.";
+    if (!state.notifyCapabilities?.delivery_enabled || !state.notifyCapabilities?.channels?.telegram?.configured || !state.notifyCapabilities?.channels?.telegram?.available) return "Telegram \uC54C\uB9BC \uC804\uB2EC\uC774 \uD604\uC7AC \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.";
+    const telegram = state.channels.find((channel) => channel.channel === "telegram" && channel.verified === true);
+    if (!telegram) return "\uC54C\uB9BC \uC124\uC815\uC5D0\uC11C Telegram\uC744 \uC5F0\uACB0\uD558\uACE0 \uC778\uC99D\uD558\uC138\uC694.";
+    if (!telegram.consent) return "\uC54C\uB9BC \uC124\uC815\uC5D0\uC11C Telegram \uC54C\uB9BC \uB3D9\uC758\uB97C \uCF1C\uC138\uC694.";
+    return "Telegram \uC5F0\uACB0, \uC778\uC99D \uBC0F \uB3D9\uC758\uAC00 \uD655\uC778\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+  };
+  let reminderAvailabilityPromise;
+  const refreshReminderAvailability = () => {
+    if (reminderAvailabilityPromise) return reminderAvailabilityPromise;
+    const sessionVersion = auth.sessionVersion;
+    state.reminderAvailabilityLoading = true;
+    state.reminderAvailabilityError = "";
+    const pending = Promise.allSettled([notifications.capabilities(), notifications.listChannels()]).then(([capabilities, channels]) => {
+      if (sessionVersion !== auth.sessionVersion || application.hidden) return false;
+      if (capabilities.status === "fulfilled" && channels.status === "fulfilled") {
+        state.notifyCapabilities = capabilities.value;
+        state.channels = Array.isArray(channels.value?.channels) ? channels.value.channels : [];
+      } else {
+        state.notifyCapabilities = capabilities.status === "fulfilled" ? capabilities.value : null;
+        state.channels = channels.status === "fulfilled" && Array.isArray(channels.value?.channels) ? channels.value.channels : [];
+        state.reminderAvailabilityError = "notify_unavailable";
+      }
+      state.reminderAvailabilityAt = Date.now();
+      state.reminderAvailabilityLoading = false;
+      if (currentRoute() === "create") render();
+      return isTelegramReminderReady();
+    }).finally(() => { if (reminderAvailabilityPromise === pending) reminderAvailabilityPromise = null; });
+    reminderAvailabilityPromise = pending;
+    return pending;
   };
   const saveAccount = async (event) => {
     event.preventDefault();
@@ -1162,6 +1220,11 @@ function init() {
       form.elements.namedItem(error.field)?.focus();
       return;
     }
+    if (!editing && values.reminder_minutes) {
+      const reminderReady = await refreshReminderAvailability();
+      if (auth.sessionVersion !== sessionVersion || application.hidden) return;
+      if (!reminderReady) { render(); notify(reminderAvailabilityMessage(), true); return; }
+    }
     setBusy(form, true, "저장 중…");
     try {
       if (editing) {
@@ -1186,7 +1249,7 @@ function init() {
         state.editKey = null;
         state.editFingerprint = null;
       } else {
-        const schedule = { ...changes, source: "manual", ...(values.reminder_minutes ? { reminders: [{ minutes_before: Number(values.reminder_minutes), channel: "none" }] } : {}) };
+        const schedule = { ...changes, source: "manual", ...(values.reminder_minutes && isTelegramReminderReady() ? { reminders: [{ minutes_before: Number(values.reminder_minutes), channel: "telegram" }] } : {}) };
         const fingerprint = JSON.stringify(schedule);
         if (state.createFingerprint !== fingerprint) {
           state.createFingerprint = fingerprint;
