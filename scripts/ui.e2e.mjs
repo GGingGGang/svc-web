@@ -5,7 +5,8 @@ const tokens = { access_token: "test-access", refresh_token: "test-refresh", exp
 
 // No account or schedule is written to a real service by these browser checks.
 async function mockApi(page) {
-  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
+  await page.clock.install({ time: new Date("2030-06-01T00:00:00Z") });
+  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -14,30 +15,51 @@ async function mockApi(page) {
       return route.fulfill({ contentType: "text/javascript", body: `window.appConfig = ${JSON.stringify({
         version: "browser-test",
         authBasePath: `${apiOrigin}/v1/auth`,
-        scheduleBasePath: `${apiOrigin}/v1/core`
+        scheduleBasePath: `${apiOrigin}/v1/core`,
+        notifyBasePath: `${apiOrigin}/v1/notify`
       })};` });
     }
     if (url.origin !== apiOrigin) return route.abort();
     const method = request.method();
     const body = request.postDataJSON();
     state.calls.push({ path: url.pathname, method, body, headers: request.headers(), query: url.search });
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': request.headers().origin, 'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Authorization,Content-Type,Idempotency-Key,X-Gemini-Key,X-Deletion-Receipt' } });
     if (url.pathname.endsWith("/login")) {
       if (state.loginStatus === 200) state.account = body.email === "second@example.test" ? { id: "user-b", email: body.email, display_name: "User B", timezone: "UTC" } : { id: "test-user", email: body.email, display_name: "Test User", timezone: "Asia/Seoul" };
       return route.fulfill({ status: state.loginStatus, json: state.loginStatus === 200 ? tokens : { error: "invalid_credentials" } });
     }
     if (url.pathname.endsWith("/refresh")) return route.fulfill({ status: state.refreshStatus, json: state.refreshStatus === 200 ? tokens : { error: "invalid_refresh_token" } });
-    if (url.pathname.endsWith("/register")) return route.fulfill({ status: state.registerStatus, json: state.registerStatus === 201 ? { id: "test-user" } : state.registerStatus === 400 ? { statusCode: 400, error: "Bad Request", message: state.registerMessage } : { error: "email_already_registered" } });
+    if (url.pathname.endsWith("/register")) return route.fulfill({ status: state.registerStatus, json: state.registerStatus === 201 ? { id: "test-user", verification_required: true } : state.registerStatus === 400 ? { statusCode: 400, error: "Bad Request", message: state.registerMessage } : { error: "email_already_registered" } });
     if (url.pathname === "/v1/auth/account" && method === "GET") return route.fulfill({ status: 200, json: state.account });
+    if (url.pathname === "/v1/auth/account" && method === "DELETE") return route.fulfill({ status: 202, json: { deletion_receipt: "opaque-receipt" } });
+    if (url.pathname === "/v1/auth/account/deletion" && method === "GET") return route.fulfill({ status: request.headers()["x-deletion-receipt"] === "opaque-receipt" ? 200 : 404, json: { status: "deleting" } });
+    if (url.pathname === "/v1/auth/account/deletion/unverified" && method === "POST") return route.fulfill({ status: 202, json: { accepted: true, deletion_receipt: "opaque-receipt" } });
+    if (url.pathname === "/v1/auth/email/verification/request" && method === "POST") return route.fulfill({ status: 202, json: {} });
+    if (url.pathname === "/v1/auth/email/verification/confirm" && method === "POST") return route.fulfill({ status: 200, json: { verified: true } });
+    if (url.pathname === "/v1/auth/password/reset/request" && method === "POST") return route.fulfill({ status: 202, json: {} });
+    if (url.pathname === "/v1/auth/password/reset" && method === "POST") return route.fulfill({ status: 204 });
+    if (url.pathname === "/v1/auth/account/email-change" && method === "POST") return route.fulfill({ status: 202, json: {} });
     if (url.pathname === "/v1/auth/account" && method === "PATCH") { const original = { ...state.account }; if (state.accountPatchGate) await state.accountPatchGate; const updated = { ...original, ...body }; if (state.account.id === original.id) state.account = updated; return route.fulfill({ status: 200, json: updated }); }
     if (url.pathname === "/v1/auth/password/change" && method === "POST") { if (state.passwordChangeGate) await state.passwordChangeGate; return route.fulfill({ status: 204 }); }
     if (url.pathname.endsWith("/logout")) return route.fulfill({ status: 204 });
     if (url.pathname === "/v1/auth/sessions" && method === "GET") return route.fulfill({ status: 200, json: { sessions: state.sessions } });
+    if (url.pathname === "/v1/auth/sessions/revoke-others" && method === "POST") return route.fulfill({ status: 204 });
     if (url.pathname.startsWith("/v1/auth/sessions/") && method === "DELETE") { if (state.sessionDeleteGate) await state.sessionDeleteGate; state.sessions = state.sessions.filter((session) => session.family_id !== decodeURIComponent(url.pathname.split("/").at(-1))); return route.fulfill({ status: 204 }); }
     if (url.pathname === "/v1/core/status") return route.fulfill({ status: state.serviceStatus.schedules === "unavailable" ? 503 : 200, json: state.serviceStatus });
+    if (url.pathname === "/v1/notify/capabilities") return route.fulfill({ status: 200, json: { delivery_enabled: true, channels: { telegram: { configured: true, available: true } } } });
+    if (url.pathname === "/v1/notify/channels" && method === "GET") return route.fulfill({ status: 200, json: { channels: state.notifyChannels, available: true } });
+    if (url.pathname === "/v1/notify/channels/telegram/connect" && method === "POST") return route.fulfill({ status: 200, json: { channel_id: "channel-1", verification_url: "https://t.me/test_bot?start=one-time", expires_at: "2030-06-01T01:00:00Z" } });
+    if (url.pathname.startsWith("/v1/notify/channels/") && url.pathname.endsWith("/consent") && method === "PATCH") { const channel = state.notifyChannels.find((item) => item.id === url.pathname.split("/")[4]); if (channel) channel.consent = body.enabled; return route.fulfill({ status: 200, json: { id: channel?.id, consent: body.enabled, consented_at: "2030-06-01T00:00:00Z" } }); }
+    if (url.pathname.startsWith("/v1/notify/channels/") && method === "DELETE") { state.notifyChannels = state.notifyChannels.filter((item) => item.id !== url.pathname.split("/").at(-1)); return route.fulfill({ status: 204 }); }
+    if (url.pathname === "/v1/notify/preferences/notifications" && method === "PUT") return route.fulfill({ status: 200, json: { ...body, timezone: "Asia/Seoul" } });
+    if (url.pathname === "/v1/notify/preferences/notifications" && method === "GET") return route.fulfill({ status: 200, json: { quiet_hours: null, timezone: "Asia/Seoul" } });
+    if (url.pathname === "/v1/notify/notifications/test" && method === "POST") return route.fulfill({ status: 202, json: { notification_id: "test-1", status: "pending" } });
+    if (url.pathname === "/v1/notify/notifications") return route.fulfill({ status: 200, json: { notifications: [] } });
     if (url.pathname === "/v1/core/schedules/extract") {
+
       const candidates = state.extractCandidates;
       if (state.extractGate) await state.extractGate;
-      return route.fulfill({ status: state.extractStatus, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
+      return route.fulfill({ status: state.extractStatus, headers: { "Access-Control-Allow-Origin": request.headers().origin, "Access-Control-Expose-Headers": "X-Request-ID" }, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
     }
     if (url.pathname.includes("/reminders") && method === "POST") {
       if (state.reminderGate) await state.reminderGate;
@@ -56,7 +78,7 @@ async function mockApi(page) {
           const limit = Number(params.get("limit"));
           const schedules = filtered.slice(offset, offset + limit);
           const next_cursor = offset + schedules.length < filtered.length ? String(offset + schedules.length) : null;
-          return route.fulfill({ status: state.listStatus, json: { schedules, next_cursor } });
+          return route.fulfill({ status: state.listStatus, headers: state.requestId ? { "X-Request-ID": state.requestId, "Access-Control-Expose-Headers": "X-Request-ID" } : {}, json: { schedules, next_cursor } });
         }
         return route.fulfill({ status: state.listStatus, headers: state.requestId ? { "X-Request-ID": state.requestId, "Access-Control-Expose-Headers": "X-Request-ID" } : {}, json: { schedules: state.schedules } });
       }
@@ -64,7 +86,7 @@ async function mockApi(page) {
         if (state.saveStatus !== 201 || body.title === state.failTitle) return route.fulfill({ status: state.saveStatus !== 201 ? state.saveStatus : 503, json: { error: "unavailable" } });
         const key = request.headers()["idempotency-key"];
         if (key && state.createResults.has(key)) return route.fulfill({ status: 201, json: state.createResults.get(key) });
-        const schedule = { id: "test-schedule", ...body };
+        const schedule = { id: "test-schedule", revision: 1, ...body, start_at: body.start_at || (body.start_date ? `${body.start_date}T00:00:00Z` : new Date(body.local_start_at).toISOString()), end_at: body.end_at || (body.end_date ? `${body.end_date}T00:00:00Z` : (body.local_end_at ? new Date(body.local_end_at).toISOString() : null)) };
         state.schedules.push(schedule);
         if (key) state.createResults.set(key, schedule);
         if (state.saveResponseLost) { state.saveResponseLost = false; return route.abort("failed"); }
@@ -157,7 +179,7 @@ test("auth panels, failures, logout and re-login remain usable", async ({ page }
   expect(errors).toEqual([]);
 });
 
-test("registration and reload restore a session, expired refresh returns to login", async ({ page }) => {
+test("registration requires email verification and does not create a login session", async ({ page }) => {
   const state = await mockApi(page);
   await page.goto("/");
   await page.locator('[data-auth-mode="register"]').click();
@@ -167,21 +189,44 @@ test("registration and reload restore a session, expired refresh returns to logi
   await form.locator("[name=password]").fill("Test-password-123!");
   await form.locator("[name=password_confirmation]").fill("Test-password-123!");
   await form.locator("button[type=submit]").click();
-  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  await expect(page.locator("[data-auth-message]")).toContainText("인증 메일");
+  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBeNull();
   expect(state.calls.find((call) => call.path.endsWith("/register")).body).toMatchObject({ display_name: "Browser Test", email: "browser@example.test" });
   expect(state.calls.find((call) => call.path.endsWith("/register")).body).not.toHaveProperty("password_confirmation");
   await page.reload();
-  await expect(page.locator("[data-authenticated]")).toBeVisible();
-  expect(state.calls.some((call) => call.path.endsWith("/refresh"))).toBe(true);
-  state.refreshStatus = 401;
-  await page.reload();
   await expect(page.locator("[data-login-form]")).toBeVisible();
-  await expect(page.locator("[data-authenticated]")).toBeHidden();
-  await expect(page.locator("[data-auth-message]")).toContainText("만료");
-  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBeNull();
+  expect(state.calls.some((call) => call.path.endsWith("/refresh"))).toBe(false);
 });
 
-test("registration validates fields before request and keeps successful account after login failure", async ({ page }) => {
+test("email recovery, token confirmation, and deletion receipts use their safe API contracts", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/#reset=reset-token");
+  const resetForm = page.locator("[data-reset-password]");
+  await expect(resetForm).toBeVisible();
+  await resetForm.locator("[name=new_password]").fill("New-password-123!");
+  await resetForm.locator("button[type=submit]").click();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  expect(state.calls.some((call) => call.path === "/v1/auth/password/reset" && call.body.token === "reset-token")).toBe(true);
+  await page.locator("[data-toggle-reset]").click();
+  await page.locator("[data-reset-request] [name=email]").fill("person@example.test");
+  await page.locator("[data-reset-request] button[type=submit]").click();
+  expect(state.calls.some((call) => call.path === "/v1/auth/password/reset/request")).toBe(true);
+  await page.evaluate(() => { location.hash = "#verify=verify-token"; });
+  await page.reload();
+  await expect.poll(() => state.calls.some((call) => call.path === "/v1/auth/email/verification/confirm")).toBe(true);
+  expect(state.calls.find((call) => call.path === "/v1/auth/email/verification/confirm").body.token).toBe("verify-token");
+  await expect(page).toHaveURL(/\/$/);
+  const receiptForm = page.locator("[data-deletion-status]");
+  await receiptForm.locator("[name=receipt]").fill("opaque-receipt");
+  await receiptForm.locator("button[type=submit]").click();
+  await expect(receiptForm.locator("[data-deletion-result]")).toContainText("진행 중");
+  const poll = state.calls.find((call) => call.path === "/v1/auth/account/deletion");
+  expect(poll.headers["x-deletion-receipt"]).toBe("opaque-receipt");
+  expect(poll.query).toBe("");
+});
+
+test("registration validates fields and routes verified signup to login", async ({ page }) => {
   const state = await mockApi(page);
   await page.goto("/");
   await page.locator('[data-auth-mode="register"]').click();
@@ -211,10 +256,9 @@ test("registration validates fields before request and keeps successful account 
   await form.locator("button[type=submit]").click();
   await expect(page.locator("[data-auth-message]")).toContainText("로그인 화면에서 다시 시도하세요");
   state.registerStatus = 201;
-  state.loginStatus = 401;
   await form.locator("button[type=submit]").click();
   await expect(page.locator("[data-login-form]")).toBeVisible();
-  await expect(page.locator("[data-auth-message]")).toContainText("계정은 생성됐습니다");
+  await expect(page.locator("[data-auth-message]")).toContainText("인증 메일");
   await expect(page.locator("[data-login-form] [name=email]")).toHaveValue("browser@example.test");
   expect(state.calls.filter((call) => call.path.endsWith("/register"))).toHaveLength(3);
   expect(state.calls.findLast((call) => call.path.endsWith("/register")).body).toEqual({
@@ -225,8 +269,8 @@ test("registration validates fields before request and keeps successful account 
 test("list retry and failed save preserve input, successful save renders escaped data", async ({ page }, testInfo) => {
   const state = await mockApi(page);
   state.schedules = [
-    { id: "past", title: "지난 일정", start_at: "2020-06-15T05:30:00Z", location: "온라인", status: "confirmed" },
-    { id: "future", title: "프로젝트 회고", start_at: "2099-06-15T05:30:00Z", location: "회의실", status: "confirmed" }
+    { id: "past", title: "지난 일정", start_at: "2030-05-15T05:30:00Z", location: "온라인", status: "confirmed" },
+    { id: "future", title: "프로젝트 회고", start_at: "2030-06-15T05:30:00Z", location: "회의실", status: "confirmed" }
   ];
   state.listStatus = 503;
   await page.goto("/");
@@ -241,7 +285,11 @@ test("list retry and failed save preserve input, successful save renders escaped
   await navigate(page, "schedules");
   await page.locator("[data-toggle-past]").click();
   await expect(page.locator("[data-view]")).toContainText("지난 일정");
-  expect(state.calls.findLast((call) => call.method === "GET" && call.path.endsWith("/schedules")).query).toBe("");
+  const bounded = new URLSearchParams(state.calls.findLast((call) => call.method === "GET" && call.path.endsWith("/schedules")).query);
+  expect(bounded.has("from")).toBe(true);
+  expect(bounded.has("to")).toBe(true);
+  expect(bounded.get("limit")).toBe("20");
+  expect(bounded.get("timezone")).toBe("Asia/Seoul");
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
   const title = '<img src=x onerror="alert(1)"> 회의';
@@ -265,7 +313,7 @@ test("list retry and failed save preserve input, successful save renders escaped
   expect(saved.headers.authorization).toBe("Bearer test-access");
   expect(saved.headers["idempotency-key"]).toBeTruthy();
   expect(state.calls.filter((call) => call.method === "POST" && call.path.endsWith("/schedules")).map((call) => call.headers["idempotency-key"])).toEqual([saved.headers["idempotency-key"], saved.headers["idempotency-key"]]);
-  expect(saved.body).toMatchObject({ title, location: "온라인", status: "confirmed", all_day: false, source: "manual" });
+  expect(saved.body).toMatchObject({ title, location: "온라인", status: "confirmed", all_day: false, timezone: "Asia/Seoul", local_start_at: "2030-06-15T14:30:00", source: "manual" });
   await noPageOverflow(page);
   await page.screenshot({ path: testInfo.outputPath("schedules.png"), fullPage: true, animations: "disabled" });
 });
@@ -317,7 +365,7 @@ test("service status distinguishes followup delay from unavailable schedules", a
 
 test("schedule deletion confirms the title and waits for the server", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "프로젝트 회고", start_at: "2099-06-15T05:30:00Z", status: "confirmed" }];
+  state.schedules = [{ id: "future", title: "프로젝트 회고", start_at: "2030-06-15T05:30:00Z", status: "confirmed" }];
   page.on("dialog", async (dialog) => {
     expect(dialog.message()).toContain("프로젝트 회고");
     expect(dialog.message()).toContain("복구할 수 없습니다");
@@ -360,7 +408,7 @@ test("core schedule actions work by keyboard and detail returns focus", async ({
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
   await form.getByLabel("제목").fill("키보드 일정");
-  await form.getByLabel("시작 시간").fill("2099-06-15T14:30");
+  await form.locator('[name="start_at"]').fill("2030-06-15T14:30");
   await form.locator("button[type=submit]").focus();
   await page.keyboard.press("Enter");
   await expect(page.locator("[data-view]")).toContainText("키보드 일정");
@@ -385,7 +433,7 @@ test("core schedule actions work by keyboard and detail returns focus", async ({
 
 test("schedule edit preserves fields on failure and updates only after success", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "프로젝트 회고", start_at: "2099-06-15T05:30:00Z", location: "회의실", description: "기존 메모", status: "confirmed", all_day: false }];
+  state.schedules = [{ id: "future", title: "프로젝트 회고", start_at: "2030-06-15T05:30:00Z", location: "회의실", description: "기존 메모", status: "confirmed", all_day: false, revision: 4 }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
@@ -406,7 +454,7 @@ test("schedule edit preserves fields on failure and updates only after success",
   expect(request.path).toBe("/v1/core/schedules/future");
   expect(request.body).toMatchObject({ title: "변경된 회고", location: null, status: "confirmed" });
   expect(request.body).not.toHaveProperty("source");
-  expect(request.body).not.toHaveProperty("all_day");
+  expect(request.body).toHaveProperty("all_day", false);
   const updates = state.calls.filter((call) => call.method === "PATCH");
   expect(updates[0].headers["idempotency-key"]).toBeTruthy();
   expect(updates[1].headers["idempotency-key"]).toBe(updates[0].headers["idempotency-key"]);
@@ -449,11 +497,31 @@ test("display preferences persist and session controls call auth session APIs", 
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("svc-web.display")))).toEqual({ dateStyle: "year", hourCycle: "12", weekStart: "0" });
   expect(state.calls.some((call) => call.path === "/v1/auth/sessions" && call.method === "GET" && call.headers.authorization === "Bearer test-access")).toBe(true);
   page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("[data-revoke-others]").click();
+  expect(state.calls.some((call) => call.path === "/v1/auth/sessions/revoke-others" && call.method === "POST")).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
   await page.locator("[data-revoke-session]").click();
   await expect(page.locator("[data-revoke-session]")).toHaveCount(0);
   expect(state.calls.some((call) => call.path.endsWith("/sessions/session-a") && call.method === "DELETE")).toBe(true);
   await page.reload();
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("svc-web.display")))).toEqual({ dateStyle: "year", hourCycle: "12", weekStart: "0" });
+});
+
+test("notification settings use explicit consent, quiet hours, and one deliberate test request", async ({ page }) => {
+  const state = await mockApi(page);
+  state.notifyChannels.push({ id: "channel-1", channel: "telegram", verified: true, consent: false, connected_at: "2030-06-01T00:00:00Z", masked_destination: "@sample" });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await page.locator('[data-consent-id="channel-1"]').click();
+  await expect.poll(() => state.notifyChannels[0].consent).toBe(true);
+  await page.locator('[name="quiet_start"]').fill("22:00");
+  await page.locator('[name="quiet_end"]').fill("07:00");
+  await page.locator("[data-notification-prefs] button[type=submit]").click();
+  expect(state.calls.some((call) => call.path === "/v1/notify/preferences/notifications" && call.method === "PUT" && call.body.quiet_hours.start === "22:00")).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator('[data-test-channel="channel-1"]').click();
+  expect(state.calls.some((call) => call.path === "/v1/notify/notifications/test" && call.method === "POST" && call.body.channel_id === "channel-1" && !!call.headers["idempotency-key"])).toBe(true);
 });
 
 test("account edits use the auth API and password changes require a fresh login", async ({ page }) => {
@@ -552,7 +620,8 @@ test("AI candidates require confirmation and only failed saves retry with the sa
   await form.locator("[name=text]").fill("First tomorrow; Second next week");
   await form.locator("[name=api_key]").fill("private-test-key");
   await form.locator("button[type=submit]").click();
-  await expect(page.locator("[data-candidate]")).toHaveCount(2);
+  await expect.poll(() => state.calls.some((call) => call.path.endsWith("/extract"))).toBe(true);
+    await expect(page.locator("[data-candidate]")).toHaveCount(2);
   await expect(page.locator("[data-candidates-form]")).toContainText("일부만 추출됐습니다");
   await noPageOverflow(page);
   expect(state.schedules).toHaveLength(0);
@@ -787,8 +856,8 @@ test("manual schedule keeps optional time fields and verifies the saved detail",
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
   await form.locator("[name=title]").fill("종일 행사");
-  await form.locator("[name=start_at]").fill("2030-01-02T09:00");
-  await form.locator("[name=end_at]").fill("2030-01-02T10:00");
+  await form.locator("[name=start_at]").fill("2030-06-15T09:00");
+  await form.locator("[name=end_at]").fill("2030-06-16T00:00");
   await form.locator("[name=all_day]").check();
   await form.locator("[name=reminder_minutes]").fill("10");
   await form.locator("button[type=submit]").click();
@@ -807,14 +876,14 @@ test("past schedule can be recorded without promising a new reminder delivery", 
   await login(page);
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
-  await expect(page.locator("[data-view]")).toContainText("실제 발송 알림은 현재 지원하지 않습니다");
+  await expect(page.locator("[data-view]")).toContainText("DST가 겹치는 시각은 첫 번째 또는 두 번째 시각을 선택하세요");
   await form.locator("[name=title]").fill("지난 기록");
-  await form.locator("[name=start_at]").fill("2020-01-02T09:00");
+  await form.locator("[name=start_at]").fill("2030-05-31T09:00");
   await form.locator("[name=reminder_minutes]").fill("10");
   await form.locator("button[type=submit]").click();
   await expect(page).toHaveURL(/#schedules$/);
   const create = state.calls.find((call) => call.method === "POST" && call.path === "/v1/core/schedules");
-  expect(new Date(create.body.start_at).getTime()).toBeLessThan(Date.now());
+  expect(create.body.local_start_at).toBe("2030-05-31T09:00:00");
   expect(create.body.reminders).toEqual([{ minutes_before: 10, channel: "none" }]);
   await page.locator("[data-toggle-past]").click();
   await expect(page.locator("[data-view]")).toContainText("지난 기록");
@@ -822,7 +891,7 @@ test("past schedule can be recorded without promising a new reminder delivery", 
 
 test("logout discards a late detail response", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "비공개 일정", start_at: "2030-01-02T09:00:00Z", status: "confirmed", source: "manual" }];
+  state.schedules = [{ id: "future", title: "비공개 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed", source: "manual" }];
   let release;
   state.detailGate = new Promise((resolve) => { release = resolve; });
   await page.goto("/");
@@ -841,7 +910,7 @@ test("logout discards a late detail response", async ({ page }) => {
 
 test("inaccessible detail removes private list content", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "inaccessible", title: "비공개 상세", start_at: "2099-01-01T09:00:00Z", status: "confirmed" }];
+  state.schedules = [{ id: "inaccessible", title: "비공개 상세", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
@@ -855,7 +924,7 @@ test("inaccessible detail removes private list content", async ({ page }) => {
 test("deleted detail closes when a reminder action returns 404", async ({ page }) => {
   const state = await mockApi(page);
   state.reminderStatus = 404;
-  state.schedules = [{ id: "removed", title: "삭제된 비공개 일정", start_at: "2099-01-01T09:00:00Z", status: "confirmed" }];
+  state.schedules = [{ id: "removed", title: "삭제된 비공개 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
@@ -869,7 +938,7 @@ test("deleted detail closes when a reminder action returns 404", async ({ page }
 
 test("reminder action shows progress and restores its button after failure", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "reminder", title: "리마인더 일정", start_at: "2099-01-01T09:00:00Z", status: "confirmed" }];
+  state.schedules = [{ id: "reminder", title: "리마인더 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   state.reminderStatus = 503;
   let releaseReminder;
   state.reminderGate = new Promise((resolve) => { releaseReminder = resolve; });
@@ -892,7 +961,7 @@ test("reminder action shows progress and restores its button after failure", asy
 
 test("logout discards a late delete response", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "late-delete", title: "첫 계정 일정", start_at: "2099-01-01T09:00:00Z", status: "confirmed" }];
+  state.schedules = [{ id: "late-delete", title: "첫 계정 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed" }];
   let releaseDelete;
   state.deleteGate = new Promise((resolve) => { releaseDelete = resolve; });
   await page.goto("/");
@@ -912,7 +981,7 @@ test("logout discards a late delete response", async ({ page }) => {
 
 test("schedule period uses an inclusive local end date and keeps dashboard data", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "기간 일정", start_at: "2030-01-02T09:00:00Z", status: "confirmed", source: "manual" }];
+  state.schedules = [{ id: "future", title: "기간 일정", start_at: "2030-06-15T09:00:00Z", status: "confirmed", source: "manual" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
@@ -925,7 +994,7 @@ test("schedule period uses an inclusive local end date and keeps dashboard data"
   expect(new Date(query.get("to")).getTime() - new Date(query.get("from")).getTime()).toBe(2 * 86400000);
   await expect(page.locator("[data-view]")).toContainText("기간 일정");
   await navigate(page, "dashboard");
-  await expect(page.locator("[data-view]")).toContainText("기간 일정");
+  await expect(page.locator("[data-view]")).toContainText("향후 90일 일정");
 });
 
 test("bounded schedule search loads the next server cursor without repeating the first page", async ({ page }) => {
@@ -945,31 +1014,53 @@ test("bounded schedule search loads the next server cursor without repeating the
   await page.locator("[data-load-more]").click();
   await expect(page.locator("[data-view]")).toContainText("검색 대상 24");
   await expect(page.locator("[data-detail-id]")).toHaveCount(25);
-  const pagedCalls = state.calls.filter((call) => call.method === "GET" && call.path.endsWith("/schedules") && new URLSearchParams(call.query).has("limit"));
+  const pagedCalls = state.calls.filter((call) => { const params = new URLSearchParams(call.query); return call.method === "GET" && call.path.endsWith("/schedules") && params.has("limit") && params.has("q"); });
   expect(pagedCalls).toHaveLength(2);
   expect(new URLSearchParams(pagedCalls[0].query).get("q")).toBe("검색 대상");
   expect(new URLSearchParams(pagedCalls[1].query).get("cursor")).toBe("20");
 });
 
-test("stable schedule pages avoid duplicates and refresh latest results", async ({ page }) => {
+test("calendar day, week, and month controls query date windows and render a responsive calendar", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = Array.from({ length: 25 }, (_, index) => ({ id: `s-${index}`, title: `일정 ${String(index).padStart(2, "0")}`, start_at: `2030-02-${String(index + 1).padStart(2, "0")}T09:00:00Z`, status: "confirmed", source: "manual" }));
+  state.schedules = [{ id: "calendar-event", title: "달력 일정", start_at: "2030-06-01T15:00:00Z", status: "confirmed" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
-  await expect(page.locator("[data-view]")).toContainText("1 / 2쪽");
-  await expect(page.locator("[data-view]")).toContainText("일정 00");
-  await page.locator("[data-page=next]").click();
-  await expect(page.locator("[data-view]")).toContainText("일정 20");
-  await expect(page.locator("[data-view]")).not.toContainText("일정 00");
-  state.schedules.push({ id: "s-25", title: "일정 25", start_at: "2030-02-26T09:00:00Z", status: "confirmed", source: "manual" });
-  await page.locator("[data-refresh-list]").click();
-  await expect(page.locator("[data-view]")).toContainText("일정 25");
+  await page.getByRole("button", { name: "오늘" }).click();
+  await expect(page.locator(".calendar-grid.week")).toBeVisible();
+  await expect(page.locator(".calendar-event")).toContainText("달력 일정");
+  await page.getByRole("button", { name: "일", exact: true }).click();
+  await expect(page.locator(".calendar-grid.day")).toBeVisible();
+  await page.getByRole("button", { name: "월", exact: true }).click();
+  await expect(page.locator(".calendar-grid.month")).toBeVisible();
+  const form = page.locator("[data-period-form]");
+  await expect(form.locator("[name=from]")).toHaveValue(/-01$/);
+  await noPageOverflow(page);
+  const calendarQueries = state.calls.filter((call) => call.method === "GET" && call.path.endsWith("/schedules") && new URLSearchParams(call.query).has("from"));
+  expect(calendarQueries.length).toBeGreaterThanOrEqual(3);
+  expect(calendarQueries.every((call) => new URLSearchParams(call.query).get("timezone") === "Asia/Seoul")).toBe(true);
 });
 
+test("bounded schedule pages retain prior rows and refresh latest results", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = Array.from({ length: 25 }, (_, index) => ({ id: `s-${index}`, title: `Schedule ${String(index).padStart(2, "0")}`, start_at: `2030-06-${String(index + 1).padStart(2, "0")}T09:00:00Z`, status: "confirmed", source: "manual" }));
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await expect(page.locator("[data-view]")).toContainText("20개 표시 · 더 많은 결과가 있습니다.");
+  await expect(page.locator("[data-view]")).toContainText("Schedule 00");
+  await page.locator("[data-load-more]").click();
+  await expect(page.locator("[data-view]")).toContainText("Schedule 20");
+  await expect(page.locator("[data-view]")).toContainText("Schedule 00");
+  state.schedules.push({ id: "s-25", title: "Schedule 25", start_at: "2030-06-26T09:00:00Z", status: "confirmed", source: "manual" });
+  await page.locator("[data-refresh-list]").click();
+  await expect(page.locator("[data-view]")).toContainText("20개 표시");
+  await page.locator("[data-load-more]").click();
+  await expect(page.locator("[data-view]")).toContainText("Schedule 25");
+});
 test("changing display timezone leaves stored instants unchanged", async ({ page }) => {
   const state = await mockApi(page);
-  state.schedules = [{ id: "future", title: "세계 회의", start_at: "2030-01-02T09:00:00Z", status: "confirmed", source: "manual" }];
+  state.schedules = [{ id: "future", title: "세계 회의", start_at: "2030-06-15T09:00:00Z", status: "confirmed", source: "manual" }];
   await page.goto("/");
   await login(page);
   await navigate(page, "schedules");
@@ -977,28 +1068,21 @@ test("changing display timezone leaves stored instants unchanged", async ({ page
   await expect(page.locator("[data-view]")).toContainText("오전 9:00");
   await page.locator("[data-detail-id]").click();
   await expect(page.locator("dialog")).toContainText("표시 시간대: UTC");
-  expect(state.schedules[0].start_at).toBe("2030-01-02T09:00:00Z");
+  expect(state.schedules[0].start_at).toBe("2030-06-15T09:00:00Z");
 });
 
-test("dashboard counts real owned schedules and excludes cancelled entries", async ({ page }) => {
+test("dashboard labels bounded summary without claiming a total schedule count", async ({ page }) => {
   const state = await mockApi(page);
-  const today = new Date();
-  const todayAtNoon = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12);
-  const tomorrow = new Date(todayAtNoon);
-  tomorrow.setDate(tomorrow.getDate() + 1);
   state.schedules = [
-    { id: "a", title: "오늘 하나", start_at: todayAtNoon.toISOString(), status: "confirmed" },
-    { id: "b", title: "오늘 둘", start_at: todayAtNoon.toISOString(), status: "tentative" },
-    { id: "c", title: "취소 일정", start_at: todayAtNoon.toISOString(), status: "cancelled" },
-    { id: "d", title: "내일 일정", start_at: tomorrow.toISOString(), status: "confirmed" },
+    { id: "a", title: "Today meeting", start_at: "2030-06-01T03:00:00Z", status: "confirmed" },
+    { id: "b", title: "Cancelled", start_at: "2030-06-01T04:00:00Z", status: "cancelled" },
   ];
   await page.goto("/");
   await login(page);
-  await expect(page.locator("[aria-label='일정 개수']")).toContainText("오늘 2개");
-  await expect(page.locator("[aria-label='일정 개수']")).toContainText("취소 제외");
-  await expect(page.locator("[data-view]")).not.toContainText("취소 일정");
+  await expect(page.locator("[aria-label='일정 조회 범위']")).toContainText("향후 90일 일정");
+  await expect(page.locator("[aria-label='일정 조회 범위']")).toContainText("현재 페이지 2개");
+  await expect(page.locator("[data-view]")).not.toContainText("Cancelled");
 });
-
 test("schedule errors appear beside fields and focus the first invalid field", async ({ page }) => {
   const state = await mockApi(page);
   await page.goto("/");
@@ -1006,8 +1090,8 @@ test("schedule errors appear beside fields and focus the first invalid field", a
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
   await form.locator("[name=title]").fill("   ");
-  await form.locator("[name=start_at]").fill("2030-01-02T10:00");
-  await form.locator("[name=end_at]").fill("2030-01-02T09:00");
+  await form.locator("[name=start_at]").fill("2030-06-15T10:00");
+  await form.locator("[name=end_at]").fill("2030-06-15T09:00");
   await form.locator("button[type=submit]").click();
   await expect(form.locator('[data-field-error="title"]')).toContainText("제목을 입력");
   await expect(form.locator('[data-field-error="end_at"]')).toContainText("종료 시간");
@@ -1021,7 +1105,7 @@ test("schedule errors appear beside fields and focus the first invalid field", a
 test("malformed AI candidate is isolated and cannot be saved before correction", async ({ page }) => {
   const state = await mockApi(page);
   state.extractCandidates = [
-    { title: "정상", start_at: "2030-01-02T09:00:00Z", all_day: false, issues: [] },
+    { title: "정상", start_at: "2030-06-15T09:00:00Z", all_day: false, issues: [] },
     { title: 42, start_at: "not-a-date", issues: "invalid" },
   ];
   await page.goto("/");
@@ -1029,7 +1113,8 @@ test("malformed AI candidate is isolated and cannot be saved before correction",
   await navigate(page, "extract");
   await page.locator("[data-extract-form] [name=text]").fill("정상 일정과 잘못된 일정");
   await page.locator("[data-extract-form] button[type=submit]").click();
-  await expect(page.locator("[data-candidate]")).toHaveCount(2);
+  await expect.poll(() => state.calls.some((call) => call.path.endsWith("/extract"))).toBe(true);
+    await expect(page.locator("[data-candidate]")).toHaveCount(2);
   await expect(page.locator('[data-candidate="1"]')).toContainText("AI 후보 필드 형식");
   await page.locator("[data-candidates-form] button[type=submit]").click();
   await expect(page.locator('[data-candidate="1"] [data-field-error="start_at"]')).toContainText("올바른 시작 시간");
@@ -1048,7 +1133,7 @@ test("lost create response offers confirmation with the same operation key", asy
   await navigate(page, "create");
   const form = page.locator("[data-schedule-form]");
   await form.locator("[name=title]").fill("응답 유실 일정");
-  await form.locator("[name=start_at]").fill("2030-01-02T09:00");
+  await form.locator("[name=start_at]").fill("2030-06-15T09:00");
   await form.locator("button[type=submit]").click();
   await expect(form.locator("[role=alert]")).toContainText("저장 여부를 확인할 수 없습니다");
   await form.getByRole("button", { name: "같은 작업 결과 확인" }).click();

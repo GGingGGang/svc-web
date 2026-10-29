@@ -1,5 +1,6 @@
 import {
   AuthClient,
+  NotifyClient,
   ScheduleClient,
   getBrowserTimezone,
   getServiceHealth,
@@ -45,6 +46,15 @@ function localDateTime(value) {
     .toISOString()
     .slice(0, 16);
 }
+function localDateTimeInZone(value, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(value));
+  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${fields.year}-${fields.month}-${fields.day}T${fields.hour}:${fields.minute}`;
+}
+function isValidTimezone(value) {
+  try { new Intl.DateTimeFormat("en", { timeZone: value }).format(); return true; }
+  catch { return false; }
+}
 function scheduleErrors(values) {
   const start = Date.parse(values.start_at);
   const end = values.end_at ? Date.parse(values.end_at) : null;
@@ -53,6 +63,7 @@ function scheduleErrors(values) {
     title: !values.title?.trim() ? "제목을 입력하세요." : [...values.title].length > 255 ? "제목은 255자 이하여야 합니다." : "",
     start_at: !values.start_at || Number.isNaN(start) ? "올바른 시작 시간을 입력하세요." : "",
     end_at: values.end_at && (Number.isNaN(end) || end <= start) ? "종료 시간은 시작보다 늦어야 합니다." : "",
+    timezone: !values.timezone || [...values.timezone].length > 64 || !isValidTimezone(values.timezone) ? "올바른 IANA 시간대를 입력하세요." : "",
     location: [...(values.location || "")].length > 255 ? "장소는 255자 이하여야 합니다." : "",
     description: [...(values.description || "")].length > 10000 ? "설명은 10,000자 이하여야 합니다." : "",
     ...(minutes === undefined ? {} : { reminder_minutes: minutes && (!Number.isInteger(Number(minutes)) || Number(minutes) < 0 || Number(minutes) > 10080) ? "리마인더는 0~10,080분 사이로 입력하세요." : "" }),
@@ -82,6 +93,39 @@ function scheduleFailure(error, action) {
 function scheduleItem(schedule) {
   return `<li class="schedule-item"><span class="schedule-date">${scheduleDate(schedule)}</span><div><strong>${escapeHtml(schedule.title)}</strong><p>${escapeHtml(schedule.location || "장소 없음")}</p></div><span class="schedule-time">${scheduleTime(schedule)}</span></li>`;
 }
+function localDateKey(value, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(value));
+  const part = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${part.year}-${part.month}-${part.day}`;
+}
+function zonedMidnight(dateKey, timeZone) {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const wanted = Date.UTC(year, month - 1, day);
+  let instant = wanted;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(new Date(instant));
+    const fields = Object.fromEntries(parts.map(({ type, value }) => [type, Number(value)]));
+    const represented = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second);
+    instant += wanted - represented;
+  }
+  return new Date(instant);
+}
+function dateShift(dateKey, days) { const date = new Date(`${dateKey}T12:00:00Z`); date.setUTCDate(date.getUTCDate() + days); return date.toISOString().slice(0, 10); }
+function calendarMarkup(state) {
+  if (!state.calendarActive || !state.period) return "";
+  const dates = [];
+  for (let cursor = new Date(`${state.period.from}T12:00:00Z`), end = new Date(`${state.period.to}T12:00:00Z`); cursor <= end; cursor.setUTCDate(cursor.getUTCDate() + 1)) dates.push(cursor.toISOString().slice(0, 10));
+  const cells = dates.map((day) => {
+    const items = state.periodItems.filter((item) => {
+      if (item.all_day && item.start_date) return item.start_date <= day && day < (item.end_date || item.start_date);
+      const starts = localDateKey(item.start_at, displayTimezone);
+      const ends = item.end_at ? localDateKey(item.end_at, displayTimezone) : starts;
+      return starts <= day && day <= ends;
+    });
+    return `<div class="calendar-day" role="gridcell"><strong>${escapeHtml(day.slice(5))}</strong>${items.slice(0, 4).map((item) => `<div class="calendar-event">${escapeHtml(item.title)}</div>`).join("")}${items.length > 4 ? `<small>외 ${items.length - 4}개</small>` : ""}</div>`;
+  }).join("");
+  return `<div class="calendar-grid ${state.calendarMode}" role="grid" aria-label="${state.calendarMode === "day" ? "일간" : state.calendarMode === "week" ? "주간" : "월간"} 일정 달력">${cells}</div>`;
+}
 function dashboardView(state) {
   const now = new Date();
   const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -94,21 +138,21 @@ function dashboardView(state) {
   const active = state.items.filter((item) => item.status !== "cancelled");
   const upcoming = active.filter((item) => new Date(item.start_at) >= now);
   const count = (from, to) => active.filter((item) => { const start = new Date(item.start_at); return start >= from && start < to; }).length;
-  const summary = state.loading || state.error ? "" : `<div class="card form-actions" aria-label="일정 개수"><span>오늘 ${count(dayStart, nextDay)}개</span><span>이번 주 ${count(weekStart, nextWeek)}개</span><span>다가오는 일정 ${upcoming.length}개</span><small>브라우저 시간대 ${escapeHtml(getBrowserTimezone())} · ${displayPrefs.weekStart === "0" ? "일요일" : "월요일"} 시작 · 취소 제외</small></div>`;
+  const summary = state.loading || state.error ? "" : `<div class="card form-actions" aria-label="일정 조회 범위"><span>향후 90일 일정</span><span>현재 페이지 ${state.items.length}개</span><small>최대 20개씩 표시하며 페이지가 더 있으면 전체 보기를 사용하세요. 시간대 ${escapeHtml(displayTimezone)}</small></div>`;
   const body = state.loading
     ? loadingMarkup()
     : state.error
       ? errorMarkup(state.error)
       : upcoming.length
         ? `<ul class="schedule-list">${upcoming.slice(0, 5).map(scheduleItem).join("")}</ul>`
-        : emptyMarkup();
+        : state.calendarActive ? `${calendarMarkup(state)}${emptyMarkup()}` : emptyMarkup();
   return `<div class="page-heading"><div><h1>내 일정</h1><p>다가오는 일정만 간단히 보여드립니다.</p></div><a class="btn btn-primary" href="#create">${icon("M12 5v14M5 12h14")}일정 만들기</a></div>${summary}<section class="card"><div class="card-head"><div><h2>다가오는 일정</h2><p>Core API에서 가져온 실제 일정입니다.</p></div><a href="#schedules">전체 보기</a></div>${body}</section>`;
 }
 function schedulesView(state) {
-  const shown = state.period ? state.periodItems : state.showPast ? state.items : state.items.filter((item) => new Date(item.start_at) >= new Date());
+  const shown = state.period ? state.periodItems : state.items;
   const pageCount = Math.max(1, Math.ceil(shown.length / 20));
   const page = Math.min(state.page, pageCount - 1);
-  const rows = (state.period ? shown : shown.slice(page * 20, (page + 1) * 20))
+  const rows = shown
     .map(
       (item) =>
         `<tr><td><strong>${escapeHtml(item.title)}</strong></td><td>${scheduleDate(item)} ${scheduleTime(item)}</td><td>${escapeHtml(item.location || "-")}</td><td><span class="badge">${escapeHtml(item.status || "confirmed")}</span></td><td><button class="btn btn-secondary" type="button" data-detail-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.title)} 일정 상세">상세</button> <button class="btn btn-secondary" type="button" data-edit-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.title)} 일정 수정">수정</button> <button class="btn btn-secondary" type="button" data-delete-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(item.title)} 일정 삭제">삭제</button></td></tr>`,
@@ -119,9 +163,9 @@ function schedulesView(state) {
     : state.periodError || state.error
       ? errorMarkup(state.periodError || state.error)
       : shown.length
-      ? `<div class="table-wrap"><table class="schedule-table"><thead><tr><th>제목</th><th>일시</th><th>장소</th><th>상태</th><th>작업</th></tr></thead><tbody>${rows}</tbody></table></div>${state.period ? `<div class="form-actions"><span>${shown.length}개 표시${state.nextCursor ? " · 더 많은 결과가 있습니다." : " · 조회 결과의 끝입니다."}</span>${state.nextCursor ? '<button class="btn btn-secondary" type="button" data-load-more>더 불러오기</button>' : ""}</div>` : `<div class="form-actions"><button class="btn btn-secondary" type="button" data-page="previous" ${page === 0 ? "disabled" : ""}>이전</button><span>${page + 1} / ${pageCount}쪽 · ${shown.length}개</span><button class="btn btn-secondary" type="button" data-page="next" ${page + 1 >= pageCount ? "disabled" : ""}>다음</button></div>`}`
-        : emptyMarkup();
-  return `<div class="page-heading"><div><h1>모든 일정</h1><p>${state.period ? "선택 기간" : state.showPast ? "과거 일정 포함" : "현재 이후 일정"} · 시작 시각순</p></div><a class="btn btn-primary" href="#create">${icon("M12 5v14M5 12h14")}일정 만들기</a></div><section class="card"><label class="field"><span>표시 시간대</span><select class="select" data-display-timezone>${displayZones.map((zone) => `<option value="${escapeHtml(zone)}" ${zone === displayTimezone ? "selected" : ""}>${escapeHtml(zone)}</option>`).join("")}</select></label><form data-period-form class="form-actions"><label class="field"><span>시작 날짜 (브라우저 시간대)</span><input class="input" name="from" type="date" value="${escapeHtml(state.period?.from || "")}"></label><label class="field"><span>종료 날짜 (브라우저 시간대)</span><input class="input" name="to" type="date" value="${escapeHtml(state.period?.to || "")}"></label><label class="field"><span>제목·장소 검색</span><input class="input" name="q" value="${escapeHtml(state.period?.q || "")}" maxlength="255"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="">모든 상태</option><option value="confirmed" ${state.period?.status === "confirmed" ? "selected" : ""}>확정</option><option value="tentative" ${state.period?.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${state.period?.status === "cancelled" ? "selected" : ""}>취소</option></select></label><button class="btn btn-secondary" type="submit">기간 조회</button><button class="btn btn-secondary" type="button" data-clear-period>기간 초기화</button></form><button class="btn btn-secondary" type="button" data-toggle-past>${state.showPast ? "다가오는 일정만" : "과거 일정도 보기"}</button> <button class="btn btn-secondary" type="button" data-refresh-list>새로고침</button>${body}</section>`;
+      ? `${calendarMarkup(state)}<div class="table-wrap"><table class="schedule-table"><thead><tr><th>제목</th><th>일시</th><th>장소</th><th>상태</th><th>작업</th></tr></thead><tbody>${rows}</tbody></table></div><div class="form-actions"><span>${shown.length}개 표시${state.period ? state.nextCursor ? " · 더 많은 결과가 있습니다." : " · 조회 결과의 끝입니다." : state.listNextCursor ? " · 더 많은 결과가 있습니다." : " · 조회 결과의 끝입니다."}</span>${(state.period ? state.nextCursor : state.listNextCursor) ? '<button class="btn btn-secondary" type="button" data-load-more>더 불러오기</button>' : ""}</div>`
+        : state.calendarActive ? `${calendarMarkup(state)}${emptyMarkup()}` : emptyMarkup();
+  return `<div class="page-heading"><div><h1>모든 일정</h1><p>${state.period ? "선택 기간" : state.showPast ? "과거 일정 포함" : "현재 이후 일정"} · 시작 시각순</p></div><a class="btn btn-primary" href="#create">${icon("M12 5v14M5 12h14")}일정 만들기</a></div><section class="card"><label class="field"><span>표시 시간대</span><select class="select" data-display-timezone>${displayZones.map((zone) => `<option value="${escapeHtml(zone)}" ${zone === displayTimezone ? "selected" : ""}>${escapeHtml(zone)}</option>`).join("")}</select></label><div class="form-actions" aria-label="달력 탐색"><button class="btn btn-secondary" type="button" data-calendar-mode="day">일</button><button class="btn btn-secondary" type="button" data-calendar-mode="week">주</button><button class="btn btn-secondary" type="button" data-calendar-mode="month">월</button><button class="btn btn-secondary" type="button" data-calendar-nav="previous">이전</button><button class="btn btn-secondary" type="button" data-calendar-nav="today">오늘</button><button class="btn btn-secondary" type="button" data-calendar-nav="next">다음</button></div><form data-period-form class="form-actions"><label class="field"><span>시작 날짜 (브라우저 시간대)</span><input class="input" name="from" type="date" value="${escapeHtml(state.period?.from || "")}"></label><label class="field"><span>종료 날짜 (브라우저 시간대)</span><input class="input" name="to" type="date" value="${escapeHtml(state.period?.to || "")}"></label><label class="field"><span>제목·장소 검색</span><input class="input" name="q" value="${escapeHtml(state.period?.q || "")}" maxlength="255"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="">모든 상태</option><option value="confirmed" ${state.period?.status === "confirmed" ? "selected" : ""}>확정</option><option value="tentative" ${state.period?.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${state.period?.status === "cancelled" ? "selected" : ""}>취소</option></select></label><button class="btn btn-secondary" type="submit">기간 조회</button><button class="btn btn-secondary" type="button" data-clear-period>기간 초기화</button></form><button class="btn btn-secondary" type="button" data-toggle-past>${state.showPast ? "다가오는 일정만" : "과거 일정도 보기"}</button> <button class="btn btn-secondary" type="button" data-refresh-list>새로고침</button>${body}</section>`;
 }
 function createView(draft = {}, editing = false) {
   const now =
@@ -129,7 +173,7 @@ function createView(draft = {}, editing = false) {
     new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
       .toISOString()
       .slice(0, 16);
-  return `<div class="page-heading"><div><h1>${editing ? "일정 수정" : "일정 만들기"}</h1><p>입력 시간대: ${escapeHtml(getBrowserTimezone())}. 실제 발송 알림은 현재 지원하지 않습니다.</p></div></div><form class="card form-card" data-schedule-form novalidate><div class="form-grid"><label class="field"><span>제목</span><input class="input" name="title" maxlength="255" required placeholder="팀 회의" value="${escapeHtml(draft.title || "")}"></label><label class="field"><span>시작 시간</span><input class="input" name="start_at" type="datetime-local" required value="${escapeHtml(now)}"></label><label class="field"><span>종료 시간 (선택)</span><input class="input" name="end_at" type="datetime-local" value="${escapeHtml(draft.end_at || "")}"></label><label class="field"><span>장소</span><input class="input" name="location" maxlength="255" placeholder="온라인 또는 장소" value="${escapeHtml(draft.location || "")}"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="confirmed" ${draft.status === "tentative" || draft.status === "cancelled" ? "" : "selected"}>확정</option><option value="tentative" ${draft.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${draft.status === "cancelled" ? "selected" : ""}>취소</option></select></label><label class="field"><span>종일</span><input type="checkbox" name="all_day" ${draft.all_day ? "checked" : ""}></label>${editing ? "" : `<label class="field"><span>리마인더 (분 전, 선택)</span><input class="input" name="reminder_minutes" type="number" min="0" max="10080" value="${escapeHtml(draft.reminder_minutes || "")}" placeholder="없음"></label>`}<label class="field span-2"><span>설명</span><textarea class="textarea" name="description" maxlength="10000" placeholder="선택 사항">${escapeHtml(draft.description || "")}</textarea></label></div><div class="form-actions"><a class="btn btn-secondary" href="#schedules">취소</a><span class="spacer"></span><button type="submit" class="btn btn-primary">일정 저장</button></div></form>`;
+  return `<div class="page-heading"><div><h1>${editing ? "일정 수정" : "일정 만들기"}</h1><p>현지 시각과 IANA 시간대로 저장합니다. DST가 겹치는 시각은 첫 번째 또는 두 번째 시각을 선택하세요.</p></div></div><form class="card form-card" data-schedule-form novalidate><div class="form-grid"><label class="field"><span>제목</span><input class="input" name="title" maxlength="255" required placeholder="팀 회의" value="${escapeHtml(draft.title || "")}"></label><label class="field"><span>시작 시간 (현지 시간)</span><input class="input" name="start_at" type="datetime-local" required value="${escapeHtml(now)}"></label><label class="field"><span>시간대 (IANA)</span><input class="input" name="timezone" maxlength="64" required value="${escapeHtml(draft.timezone || getBrowserTimezone())}"></label><label class="field"><span>시작 시간 중복 선택 (DST)</span><select class="select" name="start_fold"><option value="">자동</option><option value="earlier" ${draft.start_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.start_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>종료 시간 (종일 일정은 종료일, 다음 날을 입력하면 그 날짜까지)</span><input class="input" name="end_at" type="datetime-local" value="${escapeHtml(draft.end_at || "")}"></label><label class="field"><span>종료 시간 중복 선택 (DST)</span><select class="select" name="end_fold"><option value="">자동</option><option value="earlier" ${draft.end_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.end_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>장소</span><input class="input" name="location" maxlength="255" placeholder="온라인 또는 장소" value="${escapeHtml(draft.location || "")}"></label><label class="field"><span>상태</span><select class="select" name="status"><option value="confirmed" ${draft.status === "tentative" || draft.status === "cancelled" ? "" : "selected"}>확정</option><option value="tentative" ${draft.status === "tentative" ? "selected" : ""}>미정</option><option value="cancelled" ${draft.status === "cancelled" ? "selected" : ""}>취소</option></select></label><label class="field"><span>종일</span><input type="checkbox" name="all_day" ${draft.all_day ? "checked" : ""}></label>${editing ? "" : `<label class="field"><span>리마인더 (분 전, 선택)</span><input class="input" name="reminder_minutes" type="number" min="0" max="10080" value="${escapeHtml(draft.reminder_minutes || "")}" placeholder="없음"></label>`}<label class="field span-2"><span>설명</span><textarea class="textarea" name="description" maxlength="10000" placeholder="선택 사항">${escapeHtml(draft.description || "")}</textarea></label></div><div class="form-actions"><a class="btn btn-secondary" href="#schedules">취소</a><span class="spacer"></span><button type="submit" class="btn btn-primary">일정 저장</button></div></form>`;
 }
 
 function candidateView(candidate, index) {
@@ -146,7 +190,7 @@ function candidateView(candidate, index) {
       <label class="field"><span>제목</span><input class="input" name="title" maxlength="255" required value="${escapeHtml(item.title || "")}"></label>
       <label class="field"><span>시작 (브라우저 시간대)</span><input class="input" type="datetime-local" name="start_at" required value="${escapeHtml(start)}"></label>
       <label class="field"><span>종료 (선택)</span><input class="input" type="datetime-local" name="end_at" value="${escapeHtml(end)}"></label>
-      <label class="field"><span>장소</span><input class="input" name="location" maxlength="255" value="${escapeHtml(item.location || "")}"></label>
+      <label class="field"><span>종료 시간 중복 선택 (DST)</span><select class="select" name="end_fold"><option value="">자동</option><option value="earlier" ${draft.end_fold === "earlier" ? "selected" : ""}>첫 번째 시각</option><option value="later" ${draft.end_fold === "later" ? "selected" : ""}>두 번째 시각</option></select></label><label class="field"><span>장소</span><input class="input" name="location" maxlength="255" value="${escapeHtml(item.location || "")}"></label>
       <label class="field span-2"><span>설명</span><textarea class="textarea" name="description" maxlength="10000">${escapeHtml(item.description || "")}</textarea></label>
       <label class="field"><input type="checkbox" name="all_day" ${item.all_day ? "checked" : ""}> 종일</label>
     </div>
@@ -168,23 +212,31 @@ function extractView(state) {
     ${draft.candidates.length ? `<form data-candidates-form novalidate><p>후보를 확인·수정하고 저장할 것만 선택하세요. 추출만으로는 저장되지 않습니다.${draft.truncated ? " 일부만 추출됐습니다. 원문을 나눠 다시 추출하세요." : ""}</p>${draft.candidates.map(candidateView).join("")}<div class="form-actions"><button type="submit" class="btn btn-primary" ${draft.saving || draft.candidates.every((item) => item.saved) ? "disabled" : ""}>${draft.saving ? "저장 중…" : "선택한 후보 저장"}</button></div></form>` : draft.extracted ? "<p>추출된 일정 후보가 없습니다. 원문을 바꿔 다시 시도하거나 직접 일정을 만드세요.</p>" : ""}`;
 }
 
+function notificationSettingsView(state) {
+  const channels = state.channelsLoading ? loadingMarkup() : state.channelsError ? `<p class="alert error" role="alert">${escapeHtml(state.channelsError)}</p>` : `<ul class="schedule-list">${state.channels.map((channel) => `<li class="schedule-item"><div><strong>Telegram ${channel.verified ? "연결됨" : "인증 대기"}</strong><p>${escapeHtml(channel.masked_destination || "목적지 비공개")} · 동의 ${channel.consent ? "사용" : "중지"}</p></div>${channel.verified ? `<button class="btn btn-secondary" data-consent-id="${escapeHtml(channel.id)}" data-consent="${!channel.consent}">${channel.consent ? "알림 중지" : "알림 동의"}</button> <button class="btn btn-secondary" data-test-channel="${escapeHtml(channel.id)}">테스트 알림</button> <button class="btn btn-secondary" data-remove-channel="${escapeHtml(channel.id)}">연결 해제</button>` : ""}</li>`).join("") || "<li>연결된 알림 채널이 없습니다.</li>"}</ul>`;
+  const preferences = state.notificationPrefs || {};
+  const history = state.notificationHistoryLoading ? loadingMarkup() : state.notificationHistoryError ? `<p class="alert error" role="alert">${escapeHtml(state.notificationHistoryError)}</p>` : `<ul class="schedule-list">${(state.notificationHistory || []).map((item) => `<li class="schedule-item"><div><strong>${escapeHtml(item.channel)} · ${escapeHtml(item.status)}</strong><p>${escapeHtml(new Date(item.scheduled_at || item.created_at).toLocaleString("ko-KR"))}</p></div><span>시도 ${Number(item.attempt_count) || 0}회</span></li>`).join("") || "<li>최근 알림 이력이 없습니다.</li>"}</ul>`;
+  return `<section class="card form-card"><h2>알림 설정</h2><p>알림을 보내려면 채널 연결과 별도 동의가 필요합니다. 연결만으로 예약 알림이 전송되지는 않습니다.</p>${state.notifyCapabilities?.channels?.telegram?.available ? "" : "<p class=\"alert info\">Telegram 알림 채널이 현재 비활성화되어 있습니다.</p>"}<button class="btn btn-secondary" type="button" data-connect-telegram ${state.notifyCapabilities?.channels?.telegram?.available ? "" : "disabled"}>Telegram 연결</button>${state.telegramVerificationUrl ? `<p>Telegram에서 ${new Date(state.telegramVerificationExpiresAt).toLocaleTimeString("ko-KR")}까지 연결을 완료하세요. <a href="${escapeHtml(state.telegramVerificationUrl)}" target="_blank" rel="noopener noreferrer">Telegram 인증 열기</a></p>` : ""}<button class="btn btn-secondary" type="button" data-refresh-notifications>새로고침</button>${channels}<form data-notification-prefs><h3>방해 금지 시간</h3><div class="form-grid"><label class="field"><span>시작</span><input class="input" type="time" name="quiet_start" value="${escapeHtml(preferences.quiet_hours?.start || "")}"></label><label class="field"><span>종료</span><input class="input" type="time" name="quiet_end" value="${escapeHtml(preferences.quiet_hours?.end || "")}"></label></div><p>시간대: ${escapeHtml(preferences.timezone || state.account?.timezone || getBrowserTimezone())}</p><button class="btn btn-secondary" type="submit">방해 금지 저장</button></form><h3>최근 알림 (최대 30일)</h3>${history}</section>`;
+}
+
 function settingsView(state) {
   const account = state.account || {};
-  const sessions = state.sessionsLoading ? loadingMarkup() : state.sessionsError ? `<p class="alert error" role="alert">${escapeHtml(state.sessionsError)}</p>` : `<ul class="schedule-list">${state.sessions.map((session) => `<li class="schedule-item"><div><strong>로그인 세션</strong><p>시작 ${escapeHtml(new Date(session.created_at).toLocaleString("ko-KR"))}<br>최근 활동 ${escapeHtml(new Date(session.last_active_at).toLocaleString("ko-KR"))}</p></div><button class="btn btn-secondary" type="button" data-revoke-session="${escapeHtml(session.family_id)}">세션 종료</button></li>`).join("") || "<li>활성 세션이 없습니다.</li>"}</ul>`;
-  return `<div class="page-heading"><div><h1>설정</h1><p>표시 설정은 이 브라우저에 저장되며 일정의 실제 시각은 바뀌지 않습니다.</p></div></div><section class="card form-card"><h2>계정 정보</h2><form data-account-form><div class="form-grid"><label class="field"><span>이메일</span><input class="input" value="${escapeHtml(account.email || "")}" disabled></label><label class="field"><span>이름</span><input class="input" name="display_name" maxlength="100" required value="${escapeHtml(account.display_name || "")}"></label><label class="field"><span>시간대</span><input class="input" name="timezone" maxlength="64" required value="${escapeHtml(account.timezone || getBrowserTimezone())}"></label></div><div class="form-actions"><button class="btn btn-primary" type="submit">계정 정보 저장</button></div></form><form data-password-form><h3>비밀번호 변경</h3><div class="form-grid"><label class="field"><span>현재 비밀번호</span><input class="input" type="password" name="current_password" autocomplete="current-password" required></label><label class="field"><span>새 비밀번호</span><input class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="128" required></label></div><div class="form-actions"><button class="btn btn-secondary" type="submit">비밀번호 변경</button></div></form></section><section class="card form-card"><h2>일정 표시</h2><div class="form-grid"><label class="field"><span>날짜 표시</span><select class="select" data-pref="dateStyle"><option value="short" ${displayPrefs.dateStyle === "short" ? "selected" : ""}>월·일</option><option value="year" ${displayPrefs.dateStyle === "year" ? "selected" : ""}>년·월·일</option></select></label><label class="field"><span>시간 표시</span><select class="select" data-pref="hourCycle"><option value="24" ${displayPrefs.hourCycle === "24" ? "selected" : ""}>24시간제</option><option value="12" ${displayPrefs.hourCycle === "12" ? "selected" : ""}>12시간제</option></select></label><label class="field"><span>주 시작 요일</span><select class="select" data-pref="weekStart"><option value="1" ${displayPrefs.weekStart === "1" ? "selected" : ""}>월요일</option><option value="0" ${displayPrefs.weekStart === "0" ? "selected" : ""}>일요일</option></select></label></div></section><section class="card form-card"><h2>로그인 세션</h2><p>세션 종료는 이 세션의 토큰 갱신을 막습니다. 이미 발급된 접근 토큰은 최대 1시간 더 유효할 수 있습니다.</p><button class="btn btn-secondary" type="button" data-refresh-sessions>세션 새로고침</button>${sessions}</section>`;
+  const sessions = state.sessionsLoading ? loadingMarkup() : state.sessionsError ? `<p class="alert error" role="alert">${escapeHtml(state.sessionsError)}</p>` : `<ul class="schedule-list">${state.sessions.map((session) => `<li class="schedule-item"><div><strong>로그인 세션${session.is_current ? " · 현재 세션" : ""}</strong><p>시작 ${escapeHtml(new Date(session.created_at).toLocaleString("ko-KR"))}<br>최근 활동 ${escapeHtml(new Date(session.last_active_at).toLocaleString("ko-KR"))}</p></div>${session.is_current ? "<span>현재 로그인</span>" : `<button class="btn btn-secondary" type="button" data-revoke-session="${escapeHtml(session.family_id)}">세션 종료</button>`}</li>`).join("") || "<li>활성 세션이 없습니다.</li>"}</ul>`;
+  return `<div class="page-heading"><div><h1>설정</h1><p>표시 설정은 이 브라우저에 저장되며 일정의 실제 시각은 바뀌지 않습니다.</p></div></div><section class="card form-card"><h2>계정 정보</h2><form data-account-form><div class="form-grid"><label class="field"><span>이메일</span><input class="input" value="${escapeHtml(account.email || "")}" disabled></label><label class="field"><span>이름</span><input class="input" name="display_name" maxlength="100" required value="${escapeHtml(account.display_name || "")}"></label><label class="field"><span>시간대</span><input class="input" name="timezone" maxlength="64" required value="${escapeHtml(account.timezone || getBrowserTimezone())}"></label></div><div class="form-actions"><button class="btn btn-primary" type="submit">계정 정보 저장</button></div></form><div class="form-actions"><button class="btn btn-secondary" type="button" data-request-verification>현재 이메일 인증 메일 다시 보내기</button></div><form data-email-change-form><h3>이메일 변경</h3><div class="form-grid"><label class="field"><span>새 이메일</span><input class="input" type="email" name="new_email" autocomplete="email" required></label><label class="field"><span>현재 비밀번호</span><input class="input" type="password" name="current_password" autocomplete="current-password" required></label></div><div class="form-actions"><button class="btn btn-secondary" type="submit">인증 메일 요청</button></div></form><form data-password-form><h3>비밀번호 변경</h3><div class="form-grid"><label class="field"><span>현재 비밀번호</span><input class="input" type="password" name="current_password" autocomplete="current-password" required></label><label class="field"><span>새 비밀번호</span><input class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="128" required></label></div><div class="form-actions"><button class="btn btn-secondary" type="submit">비밀번호 변경</button></div></form><form data-delete-account-form><h3>계정 삭제</h3><p>삭제 요청 후 계정 접근이 차단됩니다. 완료 여부는 삭제 영수증으로 확인할 수 있습니다.</p><label class="field"><span>현재 비밀번호</span><input class="input" type="password" name="current_password" autocomplete="current-password" required></label><label class="field"><span><input type="checkbox" name="confirm" required> 계정 삭제를 요청합니다.</span></label><div class="form-actions"><button class="btn btn-secondary" type="submit">계정 삭제 요청</button></div></form></section>${notificationSettingsView(state)}<section class="card form-card"><h2>일정 표시</h2><div class="form-grid"><label class="field"><span>날짜 표시</span><select class="select" data-pref="dateStyle"><option value="short" ${displayPrefs.dateStyle === "short" ? "selected" : ""}>월·일</option><option value="year" ${displayPrefs.dateStyle === "year" ? "selected" : ""}>년·월·일</option></select></label><label class="field"><span>시간 표시</span><select class="select" data-pref="hourCycle"><option value="24" ${displayPrefs.hourCycle === "24" ? "selected" : ""}>24시간제</option><option value="12" ${displayPrefs.hourCycle === "12" ? "selected" : ""}>12시간제</option></select></label><label class="field"><span>주 시작 요일</span><select class="select" data-pref="weekStart"><option value="1" ${displayPrefs.weekStart === "1" ? "selected" : ""}>월요일</option><option value="0" ${displayPrefs.weekStart === "0" ? "selected" : ""}>일요일</option></select></label></div></section><section class="card form-card"><h2>로그인 세션</h2><p>개별 세션을 종료하거나 현재 세션 외의 모든 세션의 토큰 갱신을 차단할 수 있습니다. 이미 발급된 접근 토큰은 최대 1시간 더 유효할 수 있습니다.</p><button class="btn btn-secondary" type="button" data-revoke-others>현재 세션 외 모두 종료</button> <button class="btn btn-secondary" type="button" data-refresh-sessions>세션 새로고침</button>${sessions}</section>`;
 }
 
 function init() {
   const config = readConfig();
   const auth = new AuthClient({ config });
   const schedules = new ScheduleClient({ config, authClient: auth });
+  const notifications = new NotifyClient({ authClient: auth, basePath: config.notifyBasePath ?? "/api/notify" });
   const anonymous = document.querySelector("[data-auth-anonymous]");
   const application = document.querySelector("[data-authenticated]");
   const serviceStatus = document.querySelector("[data-service-status]");
   const view = document.querySelector("[data-view]");
   const toast = document.querySelector("[data-toast]");
-  const state = { items: [], loading: false, error: "", showPast: false, page: 0, period: null, periodItems: [], periodLoading: false, periodError: "", draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null, deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null, formDirty: false, formBaseline: "", formRoute: "", lastHash: location.hash, sessions: [], sessionsLoading: false, sessionsError: "", account: null,
-    extract: { text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false, candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0 } };
+  const state = { items: [], loading: false, error: "", showPast: false, page: 0, listRange: null, listNextCursor: null, calendarMode: "week", calendarDate: new Date(), calendarActive: false, period: null, periodItems: [], periodLoading: false, periodError: "", draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null, deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null, formDirty: false, formBaseline: "", formRoute: "", lastHash: location.hash, sessions: [], sessionsLoading: false, sessionsError: "", account: null,
+    channels: [], channelsLoading: false, channelsError: "", notifyCapabilities: null, telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(), notificationPrefs: null, notificationHistory: [], notificationHistoryLoading: false, notificationHistoryError: "", extract: { text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false, candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0 } };
   const titles = {
     extract: ["AI", "일정 추출"],
     settings: ["ACCOUNT", "설정"],
@@ -203,6 +255,18 @@ function init() {
     if (!button.dataset.label) button.dataset.label = button.textContent;
     button.disabled = busy;
     button.textContent = busy ? label : button.dataset.label;
+  };
+  const resetFormFields = (form) => {
+    for (const field of Array.from(form.elements)) {
+      if (field instanceof HTMLInputElement && ["checkbox", "radio"].includes(field.type)) field.checked = field.defaultChecked;
+      else if (field instanceof HTMLSelectElement) {
+        field.selectedIndex = -1;
+        for (let index = 0; index < field.options.length; index++) {
+          if (field.options[index].defaultSelected) field.selectedIndex = index;
+        }
+      }
+      else if ("value" in field) field.value = field.defaultValue;
+    }
   };
   const feedback = (message, type = "info") => {
     const target = document.querySelector("[data-auth-message]");
@@ -305,10 +369,10 @@ function init() {
       ? "계정을 만들어요"
       : "다시 만나서 반가워요";
     document.querySelector("[data-auth-subtitle]").textContent = register
-      ? "가입 후 바로 로그인할 수 있어요."
+      ? "가입 후 이메일 인증이 필요합니다."
       : "계속하려면 로그인하세요.";
     feedback(
-      register ? "가입 후 바로 로그인됩니다." : "API Gateway에 연결합니다.",
+      register ? "가입 후 인증 메일을 확인하세요." : "API Gateway에 연결합니다.",
     );
   };
   const render = () => {
@@ -343,12 +407,18 @@ function init() {
     view
       .querySelector("[data-reload]")
       ?.addEventListener("click", loadSchedules);
-    view.querySelector("[data-toggle-past]")?.addEventListener("click", () => { state.showPast = !state.showPast; state.page = 0; render(); });
-    view.querySelector("[data-display-timezone]")?.addEventListener("change", (event) => { displayTimezone = event.target.value; render(); });
-    view.querySelector("[data-refresh-list]")?.addEventListener("click", loadSchedules);
+    view.querySelector("[data-toggle-past]")?.addEventListener("click", () => { state.showPast = !state.showPast; state.page = 0; state.listRange = null; state.listNextCursor = null; loadSchedules(); });
+    view.querySelector("[data-display-timezone]")?.addEventListener("change", (event) => { displayTimezone = event.target.value; state.listRange = null; state.listNextCursor = null; if (state.period) loadPeriod(); else loadSchedules(); });
+    view.querySelector("[data-refresh-list]")?.addEventListener("click", () => loadSchedules());
     view.querySelectorAll("[data-page]").forEach((button) => button.addEventListener("click", () => { state.page += button.dataset.page === "next" ? 1 : -1; render(); }));
     view.querySelector("[data-period-form]")?.addEventListener("submit", selectPeriod);
-    view.querySelector("[data-load-more]")?.addEventListener("click", () => loadPeriod(true));
+    view.querySelectorAll("[data-calendar-mode]").forEach((button) => button.addEventListener("click", () => { state.calendarMode = button.dataset.calendarMode; showCalendarWindow(); }));
+    view.querySelectorAll("[data-calendar-nav]").forEach((button) => button.addEventListener("click", () => {
+      if (button.dataset.calendarNav === "today") state.calendarDate = new Date();
+      else { const next = new Date(state.calendarDate); const amount = button.dataset.calendarNav === "next" ? 1 : -1; if (state.calendarMode === "month") next.setMonth(next.getMonth() + amount); else next.setDate(next.getDate() + amount * (state.calendarMode === "week" ? 7 : 1)); state.calendarDate = next; }
+      showCalendarWindow();
+    }));
+    view.querySelector("[data-load-more]")?.addEventListener("click", () => state.period ? loadPeriod(true) : loadSchedules(true));
     view.querySelector("[data-clear-period]")?.addEventListener("click", () => { state.period = null; state.periodItems = []; state.nextCursor = null; state.periodError = ""; state.page = 0; render(); });
     view.querySelectorAll("[data-detail-id]").forEach((button) => button.addEventListener("click", showDetail));
     view
@@ -378,6 +448,75 @@ function init() {
       notify("표시 설정을 저장했습니다.");
     }));
     view.querySelector("[data-refresh-sessions]")?.addEventListener("click", loadSessions);
+    view.querySelector("[data-revoke-others]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const sessionVersion = auth.sessionVersion;
+      if (!confirm("현재 로그인 세션을 유지하고 다른 모든 세션의 토큰 갱신을 차단할까요?")) return;
+      button.disabled = true;
+      try { await auth.revokeOtherSessions(); if (sessionVersion !== auth.sessionVersion || application.hidden) return; notify("다른 세션의 토큰 갱신을 차단했습니다."); await loadSessions(); }
+      catch (error) { if (sessionVersion !== auth.sessionVersion || application.hidden) return; button.disabled = false; notify(error.status === 409 ? "현재 인증 정보가 오래되어 다른 세션을 종료할 수 없습니다. 로그아웃한 뒤 다시 로그인하세요." : error.message, true); }
+    });
+    view.querySelector("[data-refresh-notifications]")?.addEventListener("click", loadNotifications);
+    view.querySelector("[data-connect-telegram]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget; const sessionVersion = auth.sessionVersion; button.disabled = true;
+      try { const result = await notifications.connectTelegram(); if (sessionVersion !== auth.sessionVersion || application.hidden) return; const link = new URL(result.verification_url); if (link.protocol !== "https:" || link.hostname !== "t.me") throw new Error("안전하지 않은 Telegram 인증 링크입니다."); state.telegramVerificationUrl = link.href; state.telegramVerificationExpiresAt = result.expires_at; notify("Telegram 인증 링크를 만들었습니다. 링크를 열어 연결을 마치세요."); render(); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) notify(error.status === 503 ? "알림 채널이 비활성화되어 있습니다." : error.message, true); }
+      finally { if (sessionVersion === auth.sessionVersion && !application.hidden) button.disabled = false; }
+    });
+    view.querySelectorAll("[data-consent-id]").forEach((button) => button.addEventListener("click", async () => {
+      const sessionVersion = auth.sessionVersion; button.disabled = true;
+      try { await notifications.setConsent(button.dataset.consentId, button.dataset.consent === "true"); if (sessionVersion !== auth.sessionVersion || application.hidden) return; notify(button.dataset.consent === "true" ? "알림 동의를 켰습니다." : "알림 동의를 중지했습니다."); await loadNotifications(); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { button.disabled = false; notify(error.message, true); } }
+    }));
+    view.querySelectorAll("[data-remove-channel]").forEach((button) => button.addEventListener("click", async () => {
+      const sessionVersion = auth.sessionVersion; if (!confirm("이 채널을 연결 해제하고 대기 중인 전송을 취소할까요?")) return; button.disabled = true;
+      try { await notifications.removeChannel(button.dataset.removeChannel); if (sessionVersion !== auth.sessionVersion || application.hidden) return; notify("알림 채널 연결을 해제했습니다."); await loadNotifications(); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { button.disabled = false; notify(error.message, true); } }
+    }));
+    view.querySelectorAll("[data-test-channel]").forEach((button) => button.addEventListener("click", async () => {
+      const sessionVersion = auth.sessionVersion; if (!confirm("선택한 Telegram 채널로 테스트 알림을 한 번 보낼까요?")) return; button.disabled = true;
+      try { const channelId = button.dataset.testChannel; let key = state.testNotificationKeys.get(channelId); if (!key) { key = crypto.randomUUID(); state.testNotificationKeys.set(channelId, key); } const result = await notifications.sendTest(channelId, key); if (sessionVersion !== auth.sessionVersion || application.hidden) return; state.testNotificationKeys.delete(channelId); notify(`테스트 알림 요청 상태: ${result.status || "unknown"}`); await loadNotifications(); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { button.disabled = false; notify(error.status === 429 ? "잠시 뒤 다시 테스트해 주세요." : error.message, true); } }
+    }));
+    view.querySelector("[data-notification-prefs]")?.addEventListener("submit", async (event) => {
+      event.preventDefault(); const form = event.currentTarget; const sessionVersion = auth.sessionVersion;
+      const start = form.elements.quiet_start.value; const end = form.elements.quiet_end.value;
+      if (Boolean(start) !== Boolean(end)) return notify("방해 금지 시작과 종료 시간을 모두 입력하세요.", true);
+      setBusy(form, true, "저장 중…");
+      try { await notifications.setPreferences({ quiet_hours: start ? { start, end } : null }); if (sessionVersion !== auth.sessionVersion || application.hidden) return; setBusy(form, false); notify("방해 금지 시간을 저장했습니다."); await loadNotifications(); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { setBusy(form, false); notify(error.message, true); } }
+    });
+    view.querySelector("[data-request-verification]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const sessionVersion = auth.sessionVersion;
+      button.disabled = true;
+      try { await auth.requestEmailVerification(state.account?.email); if (sessionVersion !== auth.sessionVersion || application.hidden) return; notify("인증 메일 요청을 접수했습니다. 메일을 확인하세요."); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) notify(error.message, true); }
+      finally { if (sessionVersion === auth.sessionVersion && !application.hidden) button.disabled = false; }
+    });
+    view.querySelector("[data-email-change-form]")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const sessionVersion = auth.sessionVersion;
+      const values = Object.fromEntries(new FormData(form));
+      setBusy(form, true, "요청 중…");
+      try { await auth.requestEmailChange(values); if (sessionVersion !== auth.sessionVersion || application.hidden) return; resetFormFields(form); setBusy(form, false); notify("요청을 접수했습니다. 새 이메일의 인증 안내를 확인하세요."); }
+      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { setBusy(form, false); notify(error.message, true); } }
+    });
+    view.querySelector("[data-delete-account-form]")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const sessionVersion = auth.sessionVersion;
+      if (!form.elements.confirm.checked || !confirm("계정 삭제를 요청할까요? 이 작업은 계정 접근을 차단합니다.")) return;
+      setBusy(form, true, "요청 중…");
+      try {
+        const result = await auth.deleteAccount(form.elements.current_password.value);
+        if (sessionVersion !== auth.sessionVersion || application.hidden) return;
+        auth.clear(); clearPrivateState(); application.hidden = true; anonymous.hidden = false; setMode("login");
+        document.querySelector("[data-deletion-status] [name=receipt]").value = result.deletion_receipt;
+        feedback("삭제 요청을 접수했습니다. 아래 영수증으로 진행 상태를 확인할 수 있습니다.");
+      } catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { setBusy(form, false); notify(error.message, true); } }
+    });
     view.querySelector("[data-account-form]")?.addEventListener("submit", saveAccount);
     view.querySelector("[data-password-form]")?.addEventListener("submit", changePassword);
     view.querySelectorAll("[data-revoke-session]").forEach((button) => button.addEventListener("click", async () => {
@@ -490,7 +629,7 @@ function init() {
         return;
       }
       const value = (name) => fieldset.querySelector(`[name=${name}]`).value;
-      const raw = { title: value("title"), start_at: value("start_at"), end_at: value("end_at"), location: value("location"), description: value("description") };
+      const raw = { title: value("title"), start_at: value("start_at"), end_at: value("end_at"), timezone: draft.timezone, location: value("location"), description: value("description") };
       const errors = scheduleErrors(raw);
       candidate.fieldErrors = errors;
       Object.entries(errors).forEach(([name, message]) => fieldError(fieldset, name, message));
@@ -502,6 +641,7 @@ function init() {
       }
       const schedule = {
         title: raw.title.trim(),
+        timezone: draft.timezone,
         start_at: new Date(raw.start_at).toISOString(),
         end_at: raw.end_at ? new Date(raw.end_at).toISOString() : null,
         location: raw.location || null,
@@ -657,9 +797,7 @@ function init() {
     state.periodError = "";
     render();
     try {
-      const end = new Date(`${period.to}T00:00:00`);
-      end.setDate(end.getDate() + 1);
-      const result = await schedules.listPage({ from: new Date(`${period.from}T00:00:00`).toISOString(), to: end.toISOString(), status: period.status, q: period.q, limit: 20, cursor: append ? state.nextCursor : undefined });
+      const result = await schedules.listPage({ from: zonedMidnight(period.from, displayTimezone).toISOString(), to: zonedMidnight(dateShift(period.to, 1), displayTimezone).toISOString(), timezone: displayTimezone, status: period.status, q: period.q, limit: 20, cursor: append ? state.nextCursor : undefined });
       if (auth.sessionVersion !== sessionVersion || state.period !== period || application.hidden) return;
       state.periodItems = append ? [...state.periodItems, ...result.schedules] : result.schedules;
       state.nextCursor = result.nextCursor;
@@ -690,17 +828,37 @@ function init() {
     state.periodItems = [];
     state.nextCursor = null;
     state.page = 0;
+    state.calendarActive = false;
     loadPeriod();
   };
-  const loadSchedules = async () => {
+  const dateInputValue = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const showCalendarWindow = () => {
+    const form = view.querySelector("[data-period-form]"); if (!form) return;
+    const date = new Date(state.calendarDate); date.setHours(0, 0, 0, 0);
+    let start = new Date(date); let end = new Date(date);
+    if (state.calendarMode === "week") { const firstDay = Number(displayPrefs.weekStart); start.setDate(start.getDate() - ((start.getDay() - firstDay + 7) % 7)); end = new Date(start); end.setDate(end.getDate() + 6); }
+    if (state.calendarMode === "month") { start = new Date(date.getFullYear(), date.getMonth(), 1); end = new Date(date.getFullYear(), date.getMonth() + 1, 0); }
+    form.elements.from.value = dateInputValue(start); form.elements.to.value = dateInputValue(end);
+    state.period = { from: form.elements.from.value, to: form.elements.to.value, q: form.elements.q.value.trim(), status: form.elements.status.value };
+    state.periodItems = []; state.nextCursor = null; state.calendarActive = true; loadPeriod();
+  };
+  const loadSchedules = async (append = false) => {
     const sessionVersion = auth.sessionVersion;
     state.loading = true;
     state.error = "";
     render();
     try {
-      const items = await schedules.list();
+      if (!state.listRange || !append) {
+        const today = localDateKey(new Date(), displayTimezone);
+        const from = state.showPast ? dateShift(today, -183) : today;
+        const to = dateShift(today, state.showPast ? 183 : 90);
+        state.listRange = { from: zonedMidnight(from, displayTimezone).toISOString(), to: zonedMidnight(to, displayTimezone).toISOString() };
+        if (!append) state.listNextCursor = null;
+      }
+      const result = await schedules.listPage({ ...state.listRange, timezone: displayTimezone, limit: 20, cursor: append ? state.listNextCursor : undefined });
       if (auth.sessionVersion !== sessionVersion || application.hidden) return;
-      state.items = items;
+      state.items = append ? [...state.items, ...result.schedules] : result.schedules;
+      state.listNextCursor = result.nextCursor;
     } catch (error) {
       if (auth.sessionVersion !== sessionVersion || application.hidden) return;
       state.items = [];
@@ -729,6 +887,22 @@ function init() {
     try { const account = await auth.getAccount(); if (sessionVersion === auth.sessionVersion && !application.hidden) state.account = account; }
     catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { state.account = null; notify(error.message, true); } }
     finally { if (sessionVersion === auth.sessionVersion && !application.hidden && currentRoute() === "settings") render(); }
+  };
+  const loadNotifications = async () => {
+    const sessionVersion = auth.sessionVersion;
+    state.channelsLoading = true; state.channelsError = ""; state.notificationHistoryLoading = true; state.notificationHistoryError = ""; render();
+    const now = new Date(); const from = new Date(now.getTime() - 30 * 86400000).toISOString(); const to = now.toISOString();
+    try {
+      const [capabilities, channels, prefs, history] = await Promise.all([notifications.capabilities(), notifications.listChannels(), notifications.getPreferences(), notifications.history(from, to)]);
+      if (sessionVersion !== auth.sessionVersion || application.hidden) return;
+      state.channels = Array.isArray(channels?.channels) ? channels.channels : []; state.notifyCapabilities = capabilities;
+      state.notificationPrefs = prefs;
+      state.notificationHistory = Array.isArray(history?.notifications) ? history.notifications : [];
+    } catch (error) {
+      if (sessionVersion === auth.sessionVersion && !application.hidden) { state.channelsError = error.status === 503 ? "알림 채널을 현재 사용할 수 없습니다. 설정이 완료될 때까지 알림 기능이 비활성화됩니다." : error.message; state.notificationHistoryError = error.message; }
+    } finally {
+      if (sessionVersion === auth.sessionVersion && !application.hidden) { state.channelsLoading = false; state.notificationHistoryLoading = false; if (currentRoute() === "settings") render(); }
+    }
   };
   const saveAccount = async (event) => {
     event.preventDefault();
@@ -779,15 +953,16 @@ function init() {
     closeMenu();
     if (!location.hash) location.hash = "#dashboard";
     await loadSchedules();
-    if (currentRoute() === "settings") { await Promise.all([loadSessions(), loadAccount()]); }
+    if (currentRoute() === "settings") { await Promise.all([loadSessions(), loadAccount(), loadNotifications()]); }
   };
   const editSchedule = (event) => {
-    const item = state.items.find((schedule) => schedule.id === event.currentTarget.dataset.editId);
+    const item = [...state.periodItems, ...state.items].find((schedule) => schedule.id === event.currentTarget.dataset.editId);
     if (!item) return;
     if (state.editingId !== item.id) { state.editKey = null; state.editFingerprint = null; }
     state.editingId = item.id;
     state.formDirty = false;
-    state.editDraft = { ...item, start_at: localDateTime(item.start_at), end_at: item.end_at ? localDateTime(item.end_at) : "" };
+    const timezone = item.timezone || getBrowserTimezone();
+    state.editDraft = { ...item, timezone, start_at: item.all_day && item.start_date ? `${item.start_date}T00:00` : localDateTimeInZone(item.start_at, timezone), end_at: item.end_at ? localDateTimeInZone(item.end_at, timezone) : "" };
     location.hash = "#edit";
     render();
   };
@@ -810,19 +985,20 @@ function init() {
     }
     setBusy(form, true, "저장 중…");
     try {
+      const allDay = form.elements.namedItem("all_day").checked;
+      const localTime = (value) => value ? (value.length === 16 ? `${value}:00` : value) : null;
+      const startDate = values.start_at.slice(0, 10);
+      const endDate = values.end_at ? values.end_at.slice(0, 10) : (() => { const next = new Date(`${startDate}T12:00:00Z`); next.setUTCDate(next.getUTCDate() + 1); return next.toISOString().slice(0, 10); })();
       const changes = {
         title: values.title,
-        start_at: new Date(values.start_at).toISOString(),
-        end_at: values.end_at ? new Date(values.end_at).toISOString() : null,
-        all_day: form.elements.namedItem("all_day").checked,
+        timezone: values.timezone,
+        ...(allDay ? { start_date: startDate, end_date: endDate, all_day: true } : { local_start_at: localTime(values.start_at), local_end_at: localTime(values.end_at), ...(values.start_fold ? { start_fold: values.start_fold } : {}), ...(values.end_fold ? { end_fold: values.end_fold } : {}), all_day: false }),
         location: values.location || null,
         description: values.description || null,
         status: values.status,
       };
       if (editing) {
-        const original = state.items.find((item) => item.id === state.editingId);
-        if (original && Boolean(original.all_day) === changes.all_day) delete changes.all_day;
-        if (original && (original.end_at || null) === changes.end_at) delete changes.end_at;
+        const original = [...state.periodItems, ...state.items].find((item) => item.id === state.editingId);
         const fingerprint = JSON.stringify(changes);
         if (state.editFingerprint !== fingerprint) {
           state.editFingerprint = fingerprint;
@@ -874,7 +1050,7 @@ function init() {
       const alert = document.createElement("div");
       alert.className = "alert error";
       alert.setAttribute("role", "alert");
-      alert.textContent = withRequestId(error, error.code === "expired_key" ? error.message : error.status === 409 ? "일정을 저장하지 못했습니다. 저장 내용이 충돌했습니다. 최신 목록을 확인하세요." : error.status ? scheduleFailure(error, "일정을 저장하지 못했습니다.") : `${error.name === "TimeoutError" ? "요청 시간이 초과됐습니다." : "응답을 받지 못했습니다."} 저장 여부를 확인할 수 없습니다. 목록을 확인하거나 같은 작업 결과를 다시 확인하세요.`);
+      alert.textContent = withRequestId(error, error.code === "expired_key" ? error.message : error.status === 412 ? "다른 변경 사항이 먼저 저장됐습니다. 최신 일정을 불러와 다시 수정하세요." : error.status === 428 ? "최신 일정 버전이 없어 저장할 수 없습니다. 새로고침한 뒤 다시 시도하세요." : error.status === 422 ? "해당 시간은 시간대에서 존재하지 않거나 두 번 나타납니다. DST 선택을 확인하세요." : error.status === 409 ? "일정을 저장하지 못했습니다. 저장 내용이 충돌했습니다. 최신 목록을 확인하세요." : error.status ? scheduleFailure(error, "일정을 저장하지 못했습니다.") : `${error.name === "TimeoutError" ? "요청 시간이 초과됐습니다." : "응답을 받지 못했습니다."} 저장 여부를 확인할 수 없습니다. 목록을 확인하거나 같은 작업 결과를 다시 확인하세요.`);
       if (!error.status && error.code !== "expired_key") {
         const retry = document.createElement("button");
         retry.type = "button";
@@ -889,7 +1065,7 @@ function init() {
   const deleteSchedule = async (event) => {
     const button = event.currentTarget;
     const sessionVersion = auth.sessionVersion;
-    const item = state.items.find((schedule) => schedule.id === button.dataset.deleteId);
+    const item = [...state.periodItems, ...state.items].find((schedule) => schedule.id === button.dataset.deleteId);
     if (!item || !confirm(`'${item.title}' 일정을 삭제할까요? 삭제하면 복구할 수 없습니다.`)) return;
     let operation = state.deleteKeys.get(item.id);
     if (!operation) {
@@ -971,8 +1147,9 @@ function init() {
       const fields = validateRegistration();
       if (!fields) return;
       setBusy(registerForm, true, "계정 만드는 중…");
+      let registration;
       try {
-        await auth.register(fields);
+        registration = await auth.register(fields);
       } catch (error) {
         setBusy(registerForm, false);
         const invalidField = error.status === 400 && ({
@@ -989,6 +1166,13 @@ function init() {
         feedback(withRequestId(error, error.status === 409 || !error.status
           ? "가입 여부를 확인할 수 없습니다. 이미 가입했다면 로그인 화면에서 다시 시도하세요."
           : error.message), "error");
+        return;
+      }
+      if (registration?.verification_required) {
+        setBusy(registerForm, false);
+        setMode("login");
+        feedback("인증 메일을 보냈습니다. 메일의 안내를 마친 뒤 로그인하세요.");
+        document.querySelector("[data-login-form] [name=email]").value = fields.email;
         return;
       }
       try {
@@ -1014,8 +1198,10 @@ function init() {
       anonymous.hidden = false;
       application.hidden = true;
       document.querySelectorAll(".auth-form").forEach((form) => {
-        form.reset();
-        setBusy(form, false);
+        if (form instanceof HTMLFormElement) {
+          resetFormFields(form);
+          setBusy(form, false);
+        }
       });
       registerForm.querySelectorAll("[data-error-for]").forEach((error) => registerError(error.dataset.errorFor, ""));
       document.querySelector("[data-timezone]").value = getBrowserTimezone();
@@ -1048,7 +1234,7 @@ function init() {
       state.extract.key = "";
     }
     render();
-    if (currentRoute() === "settings") { loadSessions(); loadAccount(); }
+    if (currentRoute() === "settings") { loadSessions(); loadAccount(); loadNotifications(); }
   });
   window.addEventListener("beforeunload", (event) => {
     if (!state.formDirty) return;
@@ -1066,6 +1252,52 @@ function init() {
   );
   refreshServiceStatus();
   setInterval(refreshServiceStatus, 30000);
+  document.querySelector("[data-toggle-reset]")?.addEventListener("click", () => {
+    const form = document.querySelector("[data-reset-request]");
+    form.hidden = !form.hidden;
+    if (!form.hidden) { form.elements.email.value = document.querySelector("[data-login-form] [name=email]").value; form.elements.email.focus(); }
+  });
+  document.querySelector("[data-deletion-status]")?.addEventListener("submit", async (event) => {
+    event.preventDefault(); const form = event.currentTarget; const result = form.querySelector("[data-deletion-result]");
+    setBusy(form, true, "확인 중…");
+    try { const status = await auth.getDeletionStatus(form.elements.receipt.value.trim()); result.textContent = status.status === "completed" ? "계정 삭제가 완료되었습니다." : status.status === "deleting" ? "계정 삭제가 진행 중입니다." : "진행 상태를 확인할 수 없습니다."; }
+    catch (error) { result.textContent = error.message; }
+    finally { setBusy(form, false); }
+  });
+  document.querySelector("[data-delete-unverified]")?.addEventListener("submit", async (event) => {
+    event.preventDefault(); const form = event.currentTarget;
+    if (!form.elements.confirm.checked || !confirm("입력한 계정의 삭제를 요청할까요?")) return;
+    setBusy(form, true, "요청 중…");
+    try {
+      const result = await auth.deleteUnverifiedAccount({ email: form.elements.email.value.trim(), password: form.elements.password.value });
+      resetFormFields(form);
+      if (result.deletion_receipt) { document.querySelector("[data-deletion-status] [name=receipt]").value = result.deletion_receipt; feedback("요청을 접수했습니다. 영수증으로 삭제 진행 상태를 확인하세요."); }
+      else feedback("요청을 접수했습니다. 입력한 계정이 확인되면 안내를 받습니다.");
+    } catch (error) { feedback(error.message, "error"); }
+    finally { setBusy(form, false); }
+  });
+  document.querySelector("[data-reset-request]")?.addEventListener("submit", async (event) => {
+    event.preventDefault(); const form = event.currentTarget; setBusy(form, true, "요청 중…");
+    try { await auth.requestPasswordReset(form.elements.email.value.trim()); setBusy(form, false); feedback("요청을 접수했습니다. 해당 주소가 등록되어 있으면 안내 메일을 받습니다."); }
+    catch (error) { setBusy(form, false); feedback(error.message, "error"); }
+  });
+  const actionParams = new URLSearchParams(location.hash.slice(1));
+  const resetToken = actionParams.get("reset");
+  const verificationToken = actionParams.get("verify");
+  if (resetToken) {
+    document.querySelector("[data-login-form]").hidden = true;
+    document.querySelector("[data-reset-password]").hidden = false;
+    document.querySelector("[data-reset-password]").addEventListener("submit", async (event) => {
+      event.preventDefault(); const form = event.currentTarget; const password = form.elements.new_password.value;
+      if ([...password].length < 12 || [...password].length > 128) return feedback("비밀번호는 12~128자여야 합니다.", "error");
+      setBusy(form, true, "변경 중…");
+      try { await auth.resetPassword(resetToken, password); setBusy(form, false); resetFormFields(form); form.hidden = true; document.querySelector("[data-login-form]").hidden = false; history.replaceState(null, "", location.pathname + location.search); feedback("비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요."); }
+      catch (error) { setBusy(form, false); feedback(error.status === 400 ? "재설정 링크가 만료되었거나 이미 사용되었습니다. 새 요청을 보내세요." : error.message, "error"); }
+    });
+  } else if (verificationToken) {
+    history.replaceState(null, "", location.pathname + location.search);
+    auth.confirmEmailVerification(verificationToken).then(() => feedback("이메일 인증을 완료했습니다. 로그인하세요."), (error) => feedback(error.status === 400 ? "인증 링크가 만료되었거나 이미 사용되었습니다." : error.message, "error"));
+  }
   if (auth.hasSession()) openApp(true);
   else setMode("login");
 }

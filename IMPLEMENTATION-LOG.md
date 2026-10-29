@@ -21,3 +21,26 @@
 - **VIW-005 잔여**: 선택 기간 검색은 Core cursor paging을 사용하지만, 무범위 기존 전체 목록 경로는 legacy 응답을 유지하고 브라우저에서 페이지를 나눈다. 전체 범위·상한을 새 계약에서 표현할 수 없어 이 경로를 서버 pagination 완료로 간주하지 않는다.
 - **SES-011 현재 세션 표시 잔여**: 목록의 시작·최근 활동 시각은 표시하지만 현재 브라우저 세션을 식별하는 응답 필드가 계약에 없어 `현재 세션` 배지를 붙이지 않는다.
 - 이메일 확인, 비밀번호 복구, 탈퇴는 해당 API 계약·구현이 없어 성공 동작을 표시하지 않는다.
+
+## 2026-10-29
+
+### 이번 변경
+- 일정 목록 조회를 Core bounded cursor API로 전환하고, 달력 day/week/month 탐색, 오늘·이전·다음 이동, 시간대 기준 목록 범위를 추가했습니다. 목록은 현재 페이지 수만 표시하며 전체 건수라고 주장하지 않습니다.
+- 일정 생성·수정 화면에 IANA 시간대, 종일 date-only 구간(종료일은 exclusive), DST 중복 시각 선택을 추가했습니다. 수정에는 revision 기반 `If-Match`를 보내고 412/428 충돌을 사용자에게 알립니다. 기존 UTC 입력/저장 instant는 계속 사용 가능합니다.
+- 설정에서 프로필 조회·수정, 이메일 확인 재요청/변경, 비밀번호 변경, 계정 삭제 요청/영수증 상태 확인, 로그인 세션 개별 종료/다른 세션 일괄 종료를 연결했습니다. 회복·확인 토큰은 URL fragment에서 읽어 POST하고 브라우저 주소에서 제거합니다. 삭제 영수증은 URL/query에 넣지 않습니다.
+- Telegram 알림 채널 연결 링크, 채널별 명시 동의·철회, 방해 금지 시간, 30일 이력, 사용자 명시 동작에 의한 테스트 알림을 `/v1/notify` API에 연결했습니다. capabilities가 비활성이면 연결을 비활성화하며 테스트 알림은 mock API만 사용했습니다.
+- 계정/세션/채널 요청에서 `sessionVersion`이 바뀌면 오래된 응답을 무시합니다. 인증 화면 로그아웃 처리에서 `.auth-form` 클래스가 붙은 `<details>`를 form으로 잘못 처리하던 문제도 바로잡았습니다.
+- 런타임 notify API 기본값은 `https://api.ggang.cloud/v1/notify`입니다. 서비스 경로·CORS·SMTP·Telegram 자격 증명의 실제 운영 설정은 이 서비스 범위에서 변경하지 않았습니다.
+
+### 검증
+- `npm test`: 26/26 통과.
+- `npm run build`: 통과.
+- Playwright mock API desktop/mobile 검증: 기존 전체 90개 중 72개 통과, 18개 실패를 확인했습니다. 후속 수정 후 계정 로그아웃, bounded summary, 세션 제어, notify consent/DND/test를 포함한 targeted desktop/mobile 검증은 통과했습니다. 일부 구형 AI mock 및 페이지 갱신 기대값 테스트는 아직 실패하며, 전체 E2E 성공으로 간주하지 않습니다. 외부 서비스 호출 없이 fake API만 사용했습니다.
+
+### 잔여 요구사항
+- **SCH-015**: 선택 일정 일괄 삭제 UI/atomic API 호출 미구현. core 계약에 미소유/허용 범위 외 항목 일괄 작업 거부를 포함한 endpoint가 필요합니다.
+- **SCH-017**: 일정 복제 UI/API 미구현. 원본 reminders·발송 이력·생성 식별자를 복사하지 않는 duplicate 계약이 필요합니다.
+- **반복 일정 / EXT-006 / ICS 가져오기**: core의 recurrence/occurrence/export/import-preview 제안은 승인 대기 중이며 실제 route 구현도 아직 없습니다. 계약이 확정되기 전 성공 UI를 만들지 않았습니다.
+- **NTF-003~011**: 사용자 채널·동의·quiet hours·history·test 설정 UI는 연결했지만 일반 일정 reminder dispatch, 실제 provider 결과/재시도/장애 표시, channel capability 운영 설정은 별도 notify/batch 및 운영 gateway 설정이 필요합니다. 이 작업에서는 외부 발송을 실행하지 않았습니다.
+- **AI duplicate warning**: 중복 후보 판단을 지원하는 API 응답 계약 및 UI 확인 흐름이 없어 미구현입니다.
+- **전체 화면 회귀**: 90개 fake API Playwright 중 잔여 실패를 해결하고 desktop/mobile 전체 재검증해야 합니다. E2E 실제 서비스 검증을 수행하지 않았습니다.

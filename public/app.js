@@ -3,6 +3,7 @@ const defaultConfig = {
   version: "dev",
   authBasePath: "https://api.ggang.cloud/v1/auth",
   scheduleBasePath: "https://api.ggang.cloud/v1/core",
+  notifyBasePath: "https://api.ggang.cloud/v1/notify",
 };
 
 const accessTokenKey = "svc-web.access-token";
@@ -116,7 +117,7 @@ export class AuthClient {
     return payload;
   }
 
-  async sessionRequest(path, method = "GET", body) {
+  async sessionRequest(path, method = "GET", body, extraHeaders = {}) {
     const accessToken = this.getAccessToken();
     if (!accessToken) throw new Error("로그인이 필요합니다.");
     let response;
@@ -124,7 +125,7 @@ export class AuthClient {
       response = await this.fetchImpl(authUrl(this.config, path), {
         method,
         signal: AbortSignal.timeout(15000),
-        headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}`, ...(body ? { "Content-Type": "application/json" } : {}), ...extraHeaders },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
     } catch {
@@ -147,6 +148,10 @@ export class AuthClient {
     return this.sessionRequest(`/sessions/${encodeURIComponent(familyId)}`, "DELETE");
   }
 
+  revokeOtherSessions() {
+    return this.sessionRequest("/sessions/revoke-others", "POST", {});
+  }
+
   getAccount() {
     return this.sessionRequest("/account");
   }
@@ -157,6 +162,22 @@ export class AuthClient {
 
   changePassword(fields) {
     return this.sessionRequest("/password/change", "POST", fields);
+  }
+
+  requestEmailVerification(email) { return this.request("/email/verification/request", { email }); }
+  confirmEmailVerification(token) { return this.request("/email/verification/confirm", { token }); }
+  requestPasswordReset(email) { return this.request("/password/reset/request", { email }); }
+  resetPassword(token, new_password) { return this.request("/password/reset", { token, new_password }); }
+  requestEmailChange(fields) { return this.sessionRequest("/account/email-change", "POST", fields); }
+  deleteAccount(current_password) { return this.sessionRequest("/account", "DELETE", { current_password, confirm: true }); }
+  deleteUnverifiedAccount(fields) { return this.request("/account/deletion/unverified", { ...fields, confirm: true }); }
+  async getDeletionStatus(receipt) {
+    let response;
+    try { response = await this.fetchImpl(authUrl(this.config, "/account/deletion"), { method: "GET", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", "X-Deletion-Receipt": receipt } }); }
+    catch { throw new Error("삭제 진행 상태를 확인할 수 없습니다. 연결을 확인하고 다시 시도하세요."); }
+    const payload = await safeJson(response);
+    if (!response.ok) { const error = new Error(response.status === 404 ? "삭제 영수증을 확인할 수 없습니다." : `삭제 진행 상태 요청이 실패했습니다. (HTTP ${response.status})`); error.status = response.status; throw error; }
+    return payload;
   }
 
   async register(fields) {
@@ -259,10 +280,11 @@ export class ScheduleClient {
     );
   }
 
-  listPage({ from, to, status, q, cursor, limit = 20 } = {}) {
+  listPage({ from, to, status, q, timezone, cursor, limit = 20 } = {}) {
     const query = new URLSearchParams({ from, to, limit: String(limit) });
     if (status) query.set("status", status);
     if (q) query.set("q", q);
+    if (timezone) query.set("timezone", timezone);
     if (cursor) query.set("cursor", cursor);
     return this.request(`?${query}`).then((payload) => ({ schedules: payload.schedules ?? [], nextCursor: payload.next_cursor ?? null }));
   }
@@ -299,11 +321,11 @@ export class ScheduleClient {
     });
   }
 
-  update(id, changes, idempotencyKey) {
+  update(id, changes, idempotencyKey, revision) {
     return this.request(`/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(changes),
-      ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}),
+      headers: { ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...(Number.isInteger(revision) ? { "If-Match": `"${revision}"` } : {}) },
     });
   }
 
@@ -313,6 +335,37 @@ export class ScheduleClient {
       ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}),
     });
   }
+}
+
+export class NotifyClient {
+  constructor({ authClient, fetchImpl = globalThis.fetch?.bind(globalThis), basePath = "/api/notify" } = {}) {
+    this.authClient = authClient;
+    this.fetchImpl = fetchImpl;
+    this.basePath = basePath.replace(/\/+$/, "");
+  }
+  async request(path, { method = "GET", body, headers = {} } = {}) {
+    const token = this.authClient?.getAccessToken();
+    const version = this.authClient?.sessionVersion;
+    if (!token) throw new Error("로그인이 필요합니다.");
+    const send = (access) => this.fetchImpl(`${this.basePath}${path}`, { method, signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", Authorization: `Bearer ${access}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    let response = await send(token);
+    if (response.status === 401 && this.authClient.sessionVersion === version && this.authClient.hasSession()) {
+      if (this.authClient.getAccessToken() === token) await this.authClient.refresh();
+      const refreshed = this.authClient.getAccessToken();
+      if (refreshed && this.authClient.sessionVersion === version) response = await send(refreshed);
+    }
+    if (!response.ok) { const error = new Error(`알림 설정 요청이 실패했습니다. (HTTP ${response.status})`); error.status = response.status; throw error; }
+    return response.status === 204 ? null : safeJson(response);
+  }
+  listChannels() { return this.request("/channels"); }
+  capabilities() { return this.request("/capabilities"); }
+  connectTelegram() { return this.request("/channels/telegram/connect", { method: "POST", body: {} }); }
+  setConsent(id, enabled) { return this.request(`/channels/${encodeURIComponent(id)}/consent`, { method: "PATCH", body: { enabled } }); }
+  removeChannel(id) { return this.request(`/channels/${encodeURIComponent(id)}`, { method: "DELETE" }); }
+  getPreferences() { return this.request("/preferences/notifications"); }
+  setPreferences(fields) { return this.request("/preferences/notifications", { method: "PUT", body: fields }); }
+  sendTest(channel_id, idempotencyKey) { return this.request("/notifications/test", { method: "POST", body: { channel_id }, headers: { "Idempotency-Key": idempotencyKey } }); }
+  history(from, to) { return this.request(`/notifications?${new URLSearchParams({ from, to })}`); }
 }
 
 export async function fetchJson(path, fallback) {

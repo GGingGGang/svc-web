@@ -79,6 +79,20 @@
                 required /></label
             ><button type="submit" class="btn btn-primary">로그인</button>
           </form>
+          <button class="btn btn-secondary" type="button" data-toggle-reset>비밀번호를 잊으셨나요?</button>
+          <form class="auth-form" data-reset-request hidden>
+            <label class="field"><span>이메일</span><input class="input" type="email" name="email" autocomplete="email" required /></label>
+            <button type="submit" class="btn btn-secondary">재설정 안내 요청</button>
+          </form>
+          <form class="auth-form" data-reset-password hidden>
+            <label class="field"><span>새 비밀번호</span><input class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="128" required /></label>
+            <button type="submit" class="btn btn-primary">비밀번호 재설정</button>
+          </form>
+          <form class="auth-form" data-deletion-status>
+            <label class="field"><span>계정 삭제 영수증</span><input class="input" name="receipt" autocomplete="off" required /></label>
+            <button type="submit" class="btn btn-secondary">삭제 진행 상태 확인</button>
+            <p data-deletion-result aria-live="polite"></p>
+          </form>
           <form class="auth-form" data-register-form novalidate hidden>
             <label class="field"
               ><span>이름</span
@@ -127,6 +141,12 @@
                 required /><small id="register-timezone-error" class="field-error" data-error-for="timezone" aria-live="polite"></small></label
             ><button type="submit" class="btn btn-primary">계정 만들기</button>
           </form>
+          <details class="auth-form"><summary>인증하지 않은 계정 삭제</summary><form data-delete-unverified>
+            <label class="field"><span>이메일</span><input class="input" type="email" name="email" autocomplete="email" required /></label>
+            <label class="field"><span>비밀번호</span><input class="input" type="password" name="password" autocomplete="current-password" required /></label>
+            <label class="field"><span><input type="checkbox" name="confirm" required /> 이 계정의 삭제를 요청합니다.</span></label>
+            <button type="submit" class="btn btn-secondary">삭제 요청</button>
+          </form></details>
         </div>
       </section>
     </main>

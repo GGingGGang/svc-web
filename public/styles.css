@@ -172,3 +172,5 @@ body {
   outline: 2px solid var(--primary);
   outline-offset: 3px;
 }
+
+.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:.5rem;margin:1rem 0}.calendar-grid.day{grid-template-columns:1fr}.calendar-day{min-height:6rem;border:1px solid var(--line,#d9dee7);border-radius:.6rem;padding:.5rem;overflow-wrap:anywhere}.calendar-event{font-size:.8rem;margin-top:.35rem;padding:.2rem .35rem;border-radius:.25rem;background:var(--surface-muted,#eef2f7)}@media(max-width:700px){.calendar-grid{gap:.25rem}.calendar-day{min-height:4rem;padding:.25rem;font-size:.8rem}.calendar-event{font-size:.7rem}}

@@ -50,7 +50,8 @@ test("browser helpers read config and format service status", async () => {
     serviceName: "svc-web",
     version: "abc123",
     authBasePath: "https://api.ggang.cloud/v1/auth",
-    scheduleBasePath: "https://api.ggang.cloud/v1/core"
+    scheduleBasePath: "https://api.ggang.cloud/v1/core",
+    notifyBasePath: "https://api.ggang.cloud/v1/notify"
   });
   assert.equal(statusText({ status: "ready" }), "ready");
   assert.equal(statusText({}), "unknown");

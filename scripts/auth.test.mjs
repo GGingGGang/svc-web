@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { AuthClient, ScheduleClient, authUrl, errorMessage, readConfig } from "../public/app.js";
+import { AuthClient, NotifyClient, ScheduleClient, authUrl, errorMessage, readConfig } from "../public/app.js";
 
 function storage() {
   const values = new Map();
@@ -58,12 +58,18 @@ test("session management uses bearer authentication and encodes family IDs", asy
   } });
   await client.login({ email: "user@example.com", password: "secret" });
   await client.listSessions();
+  await client.revokeOtherSessions();
   await client.deleteSession("family/id");
   assert.equal(calls[1].url, "https://api.ggang.cloud/v1/auth/sessions");
   assert.equal(calls[1].options.headers.Authorization, "Bearer access-1");
   assert.equal(calls[1].options.method, "GET");
-  assert.equal(calls[2].url, "https://api.ggang.cloud/v1/auth/sessions/family%2Fid");
-  assert.equal(calls[2].options.method, "DELETE");
+  assert.equal(calls[2].url, "https://api.ggang.cloud/v1/auth/sessions/revoke-others");
+  assert.equal(calls[2].options.method, "POST");
+  assert.equal(calls[3].url, "https://api.ggang.cloud/v1/auth/sessions/family%2Fid");
+  assert.equal(calls[3].options.method, "DELETE");
+  await client.getDeletionStatus("opaque-receipt");
+  assert.equal(calls[4].url, "https://api.ggang.cloud/v1/auth/account/deletion");
+  assert.equal(calls[4].options.headers["X-Deletion-Receipt"], "opaque-receipt");
 });
 
 test("refresh rotates the stored pair and clears an invalid session", async () => {
@@ -194,11 +200,23 @@ test("schedule update sends only editable fields to the owned resource", async (
       return new Response(JSON.stringify({ id: "schedule-1", title: "수정" }), { status: 200 });
     },
   });
-  await schedules.update("schedule-1", { title: "수정", location: null });
+  await schedules.update("schedule-1", { title: "수정", location: null }, "retry-key", 7);
   assert.equal(calls[0].url, "https://api.ggang.cloud/v1/core/schedules/schedule-1");
   assert.equal(calls[0].options.method, "PATCH");
   assert.equal(calls[0].options.headers.Authorization, "Bearer access-1");
+  assert.equal(calls[0].options.headers["If-Match"], '"7"');
   assert.deepEqual(JSON.parse(calls[0].options.body), { title: "수정", location: null });
+});
+
+test("notify test delivery uses the configured notify audience and idempotency key", async () => {
+  let call;
+  const notify = new NotifyClient({ authClient: { getAccessToken: () => "notify-access", sessionVersion: 0, hasSession: () => true }, basePath: "https://api.example.test/v1/notify", fetchImpl: async (url, options) => { call = { url, options }; return Response.json({ notification_id: "n1", status: "pending" }, { status: 202 }); } });
+  const result = await notify.sendTest("channel-1", "stable-key");
+  assert.deepEqual(result, { notification_id: "n1", status: "pending" });
+  assert.equal(call.url, "https://api.example.test/v1/notify/notifications/test");
+  assert.equal(call.options.headers.Authorization, "Bearer notify-access");
+  assert.equal(call.options.headers["Idempotency-Key"], "stable-key");
+  assert.deepEqual(JSON.parse(call.options.body), { channel_id: "channel-1" });
 });
 
 test("concurrent schedule 401s share one refresh and retry once with the same create key", async () => {
