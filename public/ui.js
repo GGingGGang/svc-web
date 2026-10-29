@@ -90,6 +90,13 @@ function scheduleFailure(error, action) {
   const reason = error.status === 401 ? "로그인이 만료되었습니다. 다시 로그인하세요." : error.status === 403 ? "이 일정에 접근할 권한이 없습니다. 목록을 새로고침하세요." : error.status === 429 ? "요청이 너무 많습니다. 잠시 후 다시 시도하세요." : error.status >= 500 ? "서버에 문제가 생겼습니다. 잠시 후 다시 시도하세요." : error.status ? "입력값이나 요청 상태를 확인하세요." : "통신이 끊겼습니다. 연결을 확인하고 다시 시도하세요.";
   return withRequestId(error, `${action} ${reason}`);
 }
+function icsImportFailure(error, action) {
+  if (error.status === 410) return "\uBBF8\uB9AC\uBCF4\uAE30\uAC00 \uB9CC\uB8CC\uB418\uC5C8\uAC70\uB098 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uD30C\uC77C\uC744 \uB2E4\uC2DC \uC62C\uB824 \uC8FC\uC138\uC694.";
+  if (error.status === 413) return "\uD30C\uC77C\uC740 1 MiB, \uC77C\uC815\uC740 100\uAC1C\uAE4C\uC9C0 \uAC00\uC838\uC62C \uC218 \uC788\uC2B5\uB2C8\uB2E4.";
+  if (error.status === 409) return "\uC120\uD0DD\uD55C \uC77C\uC815 \uC911 \uAC00\uC838\uC62C \uC218 \uC5C6\uB294 \uD56D\uBAA9\uC774 \uC788\uAC70\uB098 \uC694\uCCAD\uC774 \uCDA9\uB3CC\uD588\uC2B5\uB2C8\uB2E4. \uBB38\uC81C \uD56D\uBAA9\uC744 \uD655\uC778\uD558\uACE0 \uB2E4\uC2DC \uC2DC\uB3C4\uD558\uC138\uC694.";
+  if (error.status === 400) return "\uC62C\uBC14\uB974\uC9C0 \uC54A\uC740 iCalendar \uD30C\uC77C\uC774\uAC70\uB098 \uC120\uD0DD \uC815\uBCF4\uAC00 \uC798\uBABB\uB418\uC5C8\uC2B5\uB2C8\uB2E4.";
+  return scheduleFailure(error, action);
+}
 function scheduleItem(schedule) {
   return `<li class="schedule-item"><span class="schedule-date">${scheduleDate(schedule)}</span><div><strong>${escapeHtml(schedule.title)}</strong><p>${escapeHtml(schedule.location || "장소 없음")}</p></div><span class="schedule-time">${scheduleTime(schedule)}</span></li>`;
 }
@@ -1087,11 +1094,12 @@ function init() {
     try {
       const result = await schedules.importPreview(file);
       if (sessionVersion !== auth.sessionVersion || application.hidden) return;
-      if (Array.isArray(result?.events)) result.events.forEach((item) => { if (item.possible_duplicates?.length) item.issues = [...(item.issues || []), "possible_duplicate"]; });
+      if (typeof result?.preview_id !== "string" || !Array.isArray(result.events) || result.events.length > 100 || result.events.some((item) => typeof item?.item_id !== "string" || typeof item?.title !== "string")) throw new Error("Malformed iCalendar preview response.");
+      result.events.forEach((item) => { if (item.possible_duplicates?.length && !item.issues?.includes("possible_duplicate")) item.issues = [...(item.issues || []), "possible_duplicate"]; });
       state.icsPreview = result;
       state.icsError = result?.duplicate_file ? "이 파일은 이미 가져온 기록이 있어 중복 항목이 표시될 수 있습니다. 필요한 항목만 확인해 선택하세요." : "";
       state.icsConfirmKey = null;
-    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = scheduleFailure(error, "가져오기 미리보기를 불러오지 못했습니다."); }
+    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = icsImportFailure(error, "iCalendar \uBBF8\uB9AC\uBCF4\uAE30\uB97C \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."); }
     render();
   };
   const confirmICSImport = async () => {
@@ -1102,13 +1110,14 @@ function init() {
     if (state.icsConfirmKey?.fingerprint !== fingerprint) state.icsConfirmKey = { fingerprint, key: crypto.randomUUID() };
     const sessionVersion = auth.sessionVersion;
     try {
-      await schedules.confirmImport(state.icsPreview.preview_id, selected, state.icsConfirmKey.key);
+      const result = await schedules.confirmImport(state.icsPreview.preview_id, selected, state.icsConfirmKey.key);
       if (sessionVersion !== auth.sessionVersion || application.hidden) return;
+      if (!Array.isArray(result?.schedules) || result.schedules.length !== selected.length) throw new Error("Malformed iCalendar import response.");
       state.icsPreview = null;
       state.icsConfirmKey = null;
       state.icsError = "가져오기를 완료했습니다.";
       await loadSchedules();
-    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = scheduleFailure(error, "선택한 일정을 가져오지 못했습니다."); }
+    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = icsImportFailure(error, "iCalendar \uC77C\uC815\uC744 \uAC00\uC838\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."); }
     render();
   };
   const previewRecurrence = async (event) => {

@@ -6,7 +6,7 @@ const tokens = { access_token: "test-access", refresh_token: "test-refresh", exp
 // No account or schedule is written to a real service by these browser checks.
 async function mockApi(page) {
   await page.clock.install({ time: new Date("2030-06-01T00:00:00Z") });
-  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
+  const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, icsPreviewStatus: 201, icsConfirmStatus: 201, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -63,8 +63,8 @@ async function mockApi(page) {
       return route.fulfill({ status: state.extractStatus, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
     }
     if (url.pathname === "/v1/core/schedules/recurrence/preview" && method === "POST") return route.fulfill({ status: 200, json: { occurrences: [{ index: 1, start_at: body.local_start_at, end_at: body.local_end_at }, { index: 2, start_at: "2030-06-16T09:00:00", end_at: "2030-06-16T10:00:00" }], skipped: [{ local_date: "2030-07-31", reason: "month_day_missing" }] } });
-    if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") return route.fulfill({ status: 200, json: { preview_id: "preview-1", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true, events: [{ item_id: "event-1", title: "Imported", start_at: "2030-06-15T09:00:00Z", issues: [], possible_duplicates: ["existing-1"] }] } });
-    if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") return route.fulfill({ status: 201, json: { schedules: [{ id: "imported-1", title: "Imported" }] } });
+    if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") return state.icsPreviewStatus === 201 ? route.fulfill({ status: 201, json: { preview_id: "preview-1", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true, events: [{ item_id: "event-1", title: "Imported", start_at: "2030-06-15T09:00:00Z", issues: [], possible_duplicates: ["existing-1"] }] } }) : route.fulfill({ status: state.icsPreviewStatus, json: { error: "preview_expired" } });
+    if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") return state.icsConfirmStatus === 201 ? route.fulfill({ status: 201, json: { schedules: [{ id: "imported-1", title: "Imported" }] } }) : route.fulfill({ status: state.icsConfirmStatus, json: { error: "invalid_import_item" } });
     if (url.pathname === "/v1/core/schedules.ics" && method === "GET") return route.fulfill({ status: 200, contentType: "text/calendar; charset=utf-8", body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" });
     if (url.pathname.includes("/reminders") && method === "POST") {
       if (state.reminderGate) await state.reminderGate;
@@ -519,6 +519,29 @@ test("iCalendar import previews before selected events are confirmed", async ({ 
   const confirm = state.calls.find((call) => call.path.endsWith("/import/confirm"));
   expect(confirm.body).toEqual({ preview_id: "preview-1", item_ids: ["event-1"] });
   expect(confirm.headers["idempotency-key"]).toBeTruthy();
+});
+
+test("iCalendar import explains expired previews and keeps failed confirmation retryable", async ({ page }) => {
+  const state = await mockApi(page);
+  state.icsPreviewStatus = 410;
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const file = { name: "events.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\\r\\nEND:VCALENDAR\\r\\n") };
+  await page.locator("[data-ics-file]").setInputFiles(file);
+  const alert = page.locator("[role=alert]");
+  await expect(alert).toContainText("\uBBF8\uB9AC\uBCF4\uAE30\uAC00 \uB9CC\uB8CC\uB418\uC5C8\uAC70\uB098");
+  state.icsPreviewStatus = 201;
+  await page.locator("[data-ics-file]").setInputFiles(file);
+  await expect(page.locator("[data-ics-confirm]")).toBeVisible();
+  state.icsConfirmStatus = 409;
+  await page.locator("[data-ics-confirm]").click();
+  await expect(alert).toContainText("\uC120\uD0DD\uD55C \uC77C\uC815");
+  await expect(page.locator("[data-ics-confirm]")).toBeVisible();
+  await page.locator("[data-ics-confirm]").click();
+  const requests = state.calls.filter((call) => call.path.endsWith("/import/confirm"));
+  expect(requests).toHaveLength(2);
+  expect(requests[0].headers["idempotency-key"]).toBe(requests[1].headers["idempotency-key"]);
 });
 
 test("notification history failure does not disable channels and upcoming range is bounded", async ({ page }) => {
