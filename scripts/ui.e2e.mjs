@@ -1419,6 +1419,8 @@ test("session expiry only shows valid current refresh timestamps", async ({ page
   await login(page);
   await navigate(page, "settings");
   await expect(page.locator(".schedule-item time")).toHaveCount(1);
+  const current = page.locator(".session-list .schedule-item").filter({ has: page.locator("time") });
+  expect(await current.locator("strong").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await expect(page.locator(".schedule-item time")).toHaveAttribute("datetime", expiry);
   await expect(page.locator(".schedule-item").filter({ hasText: "현재 세션" })).toContainText("현재 갱신 토큰 만료");
 });
@@ -1450,13 +1452,15 @@ test("scoped history is on demand, rejects older and mixed results, retries and 
   state.historyPayload = { schedule_id: id, notifications: [row, { ...row, schedule_id: other }] };
   await button.click();
   await expect(history).toContainText("확인할 수 없습니다");
-  await expect(history).not.toContainText("sent");
+  await expect(history).not.toContainText("발송 접수");
   state.historyPayload.notifications = [];
   await button.click();
   await expect(history).toContainText("기록이 없습니다");
   state.historyPayload.notifications = [row];
   await button.click();
-  await expect(history).toContainText("<svg> · sent");
+  await expect(history).toContainText("<svg> · 발송 접수");
+  const summary = history.locator("strong");
+  expect(await summary.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await expect(history.locator("svg")).toHaveCount(0);
   await expect(history).toContainText("시도 2회");
   let release;
@@ -1469,5 +1473,5 @@ test("scoped history is on demand, rejects older and mixed results, retries and 
   const response = page.waitForResponse((res) => res.url().includes("/notifications?"));
   release();
   await response;
-  await expect(history).not.toContainText("sent");
+  await expect(history).not.toContainText("발송 접수");
 });
