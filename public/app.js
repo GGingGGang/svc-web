@@ -222,6 +222,15 @@ export class AuthClient {
   }
 }
 
+function matchesCalendarSource(content, source) {
+  const lines = content.replace(/\r?\n[ \t]/g, "").trimEnd().split(/\r?\n/);
+  if (lines[0] !== "BEGIN:VCALENDAR" || lines.at(-1) !== "END:VCALENDAR") return false;
+  const markers = lines.filter((line) => /^X-PLANNED-SOURCE[:;]/i.test(line));
+  if (markers.length !== 1 || markers[0] !== `X-PLANNED-SOURCE:${source}`) return false;
+  const firstComponent = lines.findIndex((line, index) => index > 0 && /^(BEGIN|END):/i.test(line));
+  return lines.indexOf(markers[0]) < firstComponent;
+}
+
 export class ScheduleClient {
   constructor({
     config,
@@ -289,13 +298,19 @@ export class ScheduleClient {
     return items;
   }
 
-  listPage({ from, to, status, q, timezone, cursor, limit = 20 } = {}) {
+  listPage({ from, to, status, source, q, timezone, cursor, limit = 20 } = {}) {
     const query = new URLSearchParams({ from, to, limit: String(limit) });
+    if (source) query.set("source", source);
     if (status) query.set("status", status);
     if (q) query.set("q", q);
     if (timezone) query.set("timezone", timezone);
     if (cursor) query.set("cursor", cursor);
-    return this.request(`?${query}`).then((payload) => ({ schedules: payload.schedules ?? [], nextCursor: payload.next_cursor ?? null }));
+    return this.request(`?${query}`).then((payload) => {
+      if (source && (!Array.isArray(payload?.schedules) || payload.schedules.some((item) => item?.source !== source))) {
+        throw new Error("출처별 조회 결과를 확인할 수 없습니다.", { cause: "source_mismatch" });
+      }
+      return { schedules: payload.schedules ?? [], nextCursor: payload.next_cursor ?? null };
+    });
   }
 
   get(id) {
@@ -346,16 +361,23 @@ export class ScheduleClient {
     return this.request(`/${encodeURIComponent(id)}?scope=${encodeURIComponent(scope)}`, { method: "DELETE", headers: { "Idempotency-Key": idempotencyKey, ...(Number.isInteger(revision) ? { "If-Match": `"${revision}"` } : {}) } });
   }
 
-  async exportICS({ from, to }) {
+  async exportICS({ from, to, source, timezone }) {
     const token = this.authClient?.getAccessToken();
     const sessionVersion = this.authClient?.sessionVersion;
     if (!token) throw new Error("Sign in is required to export schedules.");
-    const url = `${this.config.scheduleBasePath.replace(/\/+$/, "")}/schedules.ics?${new URLSearchParams({ from, to })}`;
+    const query = new URLSearchParams({ from, to });
+    if (timezone) query.set("timezone", timezone);
+    if (source) query.set("source", source);
+    const url = `${this.config.scheduleBasePath.replace(/\/+$/, "")}/schedules.ics?${query}`;
     let response = await this.fetchImpl(url, { headers: { Accept: "text/calendar", Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15000) });
     if (response.status === 401 && this.authClient?.hasSession?.() && this.authClient.sessionVersion === sessionVersion) { await this.authClient.refresh(); const renewed = this.authClient.getAccessToken(); if (renewed && this.authClient.sessionVersion === sessionVersion) response = await this.fetchImpl(url, { headers: { Accept: "text/calendar", Authorization: `Bearer ${renewed}` }, signal: AbortSignal.timeout(15000) }); }
     if (this.authClient?.sessionVersion !== sessionVersion) throw new Error("The active session changed before export finished.");
     if (!response.ok) throw Object.assign(new Error(`Schedule export failed (HTTP ${response.status})`), { status: response.status, code: (await safeJson(response)).error, requestId: responseRequestId(response) });
-    return response.text();
+    const content = await response.text();
+    if (source && !matchesCalendarSource(content, source)) {
+      throw new Error("선택한 출처의 일정만 포함됐는지 확인할 수 없어 다운로드를 중단했습니다.", { cause: "source_mismatch" });
+    }
+    return content;
   }
 
   importPreview(file) {
@@ -412,7 +434,11 @@ export class NotifyClient {
   getPreferences() { return this.request("/preferences/notifications"); }
   setPreferences(fields) { return this.request("/preferences/notifications", { method: "PUT", body: fields }); }
   sendTest(channel_id, idempotencyKey) { return this.request("/notifications/test", { method: "POST", body: { channel_id }, headers: { "Idempotency-Key": idempotencyKey } }); }
-  history(from, to) { return this.request(`/notifications?${new URLSearchParams({ from, to })}`); }
+  history(from, to, scheduleId) {
+    const query = new URLSearchParams({ from, to });
+    if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
+    return this.request(`/notifications?${query}`);
+  }
 }
 
 export async function fetchJson(path, fallback) {

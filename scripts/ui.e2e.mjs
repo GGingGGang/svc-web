@@ -57,7 +57,10 @@ async function mockApi(page) {
     if (url.pathname === "/v1/notify/preferences/notifications" && method === "PUT") return route.fulfill({ status: 200, json: { ...body, timezone: "Asia/Seoul" } });
     if (url.pathname === "/v1/notify/preferences/notifications" && method === "GET") return route.fulfill({ status: 200, json: { quiet_hours: null, timezone: "Asia/Seoul" } });
     if (url.pathname === "/v1/notify/notifications/test" && method === "POST") return route.fulfill({ status: 202, json: { notification_id: "test-1", status: "pending" } });
-    if (url.pathname === "/v1/notify/notifications") return route.fulfill({ status: state.notificationHistoryStatus, json: state.notificationHistoryStatus === 200 ? { notifications: [] } : { error: "history_incomplete" } });
+    if (url.pathname === "/v1/notify/notifications") {
+      if (state.historyGate) await state.historyGate;
+      return route.fulfill({ status: state.notificationHistoryStatus, json: state.notificationHistoryStatus === 200 ? state.historyPayload ?? { notifications: [] } : { error: "history_incomplete" } });
+    }
     if (url.pathname === "/v1/core/schedules/extract") {
 
       const candidates = state.extractCandidates;
@@ -67,7 +70,11 @@ async function mockApi(page) {
     if (url.pathname === "/v1/core/schedules/recurrence/preview" && method === "POST") return route.fulfill({ status: 200, json: { occurrences: [{ index: 1, start_at: body.local_start_at, end_at: body.local_end_at }, { index: 2, start_at: "2030-06-16T09:00:00", end_at: "2030-06-16T10:00:00" }], skipped: [{ local_date: "2030-07-31", reason: "month_day_missing" }] } });
     if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") return state.icsPreviewStatus === 201 ? route.fulfill({ status: 201, json: { preview_id: "preview-1", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true, events: [{ item_id: "event-1", title: "Imported", start_at: "2030-06-15T09:00:00Z", issues: [], possible_duplicates: ["existing-1"] }] } }) : route.fulfill({ status: state.icsPreviewStatus, json: { error: "preview_expired" } });
     if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") return state.icsConfirmStatus === 201 ? route.fulfill({ status: 201, json: { schedules: [{ id: "imported-1", title: "Imported" }] } }) : route.fulfill({ status: state.icsConfirmStatus, json: { error: "invalid_import_item" } });
-    if (url.pathname === "/v1/core/schedules.ics" && method === "GET") return route.fulfill({ status: 200, contentType: "text/calendar; charset=utf-8", body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" });
+    if (url.pathname === "/v1/core/schedules.ics" && method === "GET") {
+      const source = url.searchParams.get("source");
+      const marker = source && !state.legacyExport ? "X-PLANNED-SOURCE:" + source + "\r\n" : "";
+      return route.fulfill({ status: 200, contentType: "text/calendar; charset=utf-8", body: "BEGIN:VCALENDAR\r\n" + marker + "END:VCALENDAR\r\n" });
+    }
     if (url.pathname.includes("/reminders") && method === "POST") {
       if (state.reminderGate) await state.reminderGate;
       const telegramReady = state.notifyCapabilitiesStatus === 200 && state.notifyChannelsStatus === 200 && state.notifyChannels.some((channel) => channel.channel === "telegram" && channel.verified && channel.consent);
@@ -82,7 +89,7 @@ async function mockApi(page) {
         if (params.has("from") && params.has("to")) {
           const from = Date.parse(params.get("from"));
           const to = Date.parse(params.get("to"));
-          const filtered = state.schedules.filter((item) => Date.parse(item.start_at) >= from && Date.parse(item.start_at) < to && (!params.has("status") || item.status === params.get("status")) && (!params.has("q") || `${item.title} ${item.location || ""}`.toLocaleLowerCase().includes(params.get("q").toLocaleLowerCase())));
+          const filtered = state.schedules.filter((item) => Date.parse(item.start_at) >= from && Date.parse(item.start_at) < to && (!params.has("source") || item.source === params.get("source")) && (!params.has("status") || item.status === params.get("status")) && (!params.has("q") || `${item.title} ${item.location || ""}`.toLocaleLowerCase().includes(params.get("q").toLocaleLowerCase())));
           const offset = Number(params.get("cursor") || 0);
           const limit = Number(params.get("limit") || 20);
           const schedules = filtered.slice(offset, offset + limit);
@@ -654,6 +661,7 @@ test("notification history failure does not disable channels and upcoming range 
   await page.locator('[data-history-window="upcoming"]').click();
   const request = state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1);
   const params = new URLSearchParams(request.query);
+  expect(params.has("schedule_id")).toBe(false);
   expect(new Date(params.get("to")).getTime() - new Date(params.get("from")).getTime()).toBe(30 * 86400000);
   expect(Date.parse(params.get("from"))).toBeGreaterThan(Date.parse("2030-06-01T00:00:00Z"));
 });
@@ -792,13 +800,15 @@ test("notification settings use explicit consent, quiet hours, and one deliberat
   await navigate(page, "settings");
   await page.locator('[data-consent-id="channel-1"]').click();
   await expect.poll(() => state.notifyChannels[0].consent).toBe(true);
+  await expect(page.locator('[data-consent-id="channel-1"]')).toHaveText("알림 중지");
   await page.locator('[name="quiet_start"]').fill("22:00");
   await page.locator('[name="quiet_end"]').fill("07:00");
   await page.locator("[data-notification-prefs] button[type=submit]").click();
+  await expect(page.locator("[data-toast]")).toHaveText("방해 금지 시간을 저장했습니다.");
   expect(state.calls.some((call) => call.path === "/v1/notify/preferences/notifications" && call.method === "PUT" && call.body.quiet_hours.start === "22:00")).toBe(true);
   page.once("dialog", (dialog) => dialog.accept());
   await page.locator('[data-test-channel="channel-1"]').click();
-  expect(state.calls.some((call) => call.path === "/v1/notify/notifications/test" && call.method === "POST" && call.body.channel_id === "channel-1" && !!call.headers["idempotency-key"])).toBe(true);
+  await expect.poll(() => state.calls.some((call) => call.path === "/v1/notify/notifications/test" && call.method === "POST" && call.body.channel_id === "channel-1" && !!call.headers["idempotency-key"])).toBe(true);
 });
 
 test("account edits use the auth API and password changes require a fresh login", async ({ page }) => {
@@ -809,6 +819,7 @@ test("account edits use the auth API and password changes require a fresh login"
   const accountForm = page.locator("[data-account-form]");
   await accountForm.locator('[name="display_name"]').fill("새 이름");
   await accountForm.locator("button[type=submit]").click();
+  await expect(page.locator("[data-toast]")).toHaveText("계정 정보를 저장했습니다.");
   await expect.poll(() => state.account.display_name).toBe("새 이름");
   expect(state.calls.some((call) => call.path === "/v1/auth/account" && call.method === "PATCH" && call.body.display_name === "새 이름")).toBe(true);
   const passwordForm = page.locator("[data-password-form]");
@@ -1443,4 +1454,113 @@ test("lost create response offers confirmation with the same operation key", asy
   expect(calls).toHaveLength(2);
   expect(calls[0].headers["idempotency-key"]).toBe(calls[1].headers["idempotency-key"]);
   expect(state.schedules).toHaveLength(1);
+});
+
+test("source filter keeps search and cursor, exports only period and source, then resets", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = Array.from({ length: 22 }, (_, i) => ({
+    id: String(i), title: "회의 " + i, source: i ? "ai" : "ics", status: "confirmed", start_at: "2030-06-02T05:00:00Z"
+  }));
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const form = page.locator("[data-period-form]");
+  await form.locator("[name=from]").fill("2030-06-02");
+  await form.locator("[name=to]").fill("2030-06-02");
+  await form.locator("[name=q]").fill("회의");
+  await form.locator("[name=status]").selectOption("confirmed");
+  const source = form.getByLabel("일정 출처");
+  await source.selectOption("ai");
+  await form.locator("[type=submit]").click();
+  await expect(page.locator("[data-detail-id]")).toHaveCount(20);
+  await page.locator("[data-load-more]").click();
+  await expect(page.locator("[data-detail-id]")).toHaveCount(21);
+  const params = () => new URLSearchParams(state.calls.filter((call) => call.path.endsWith("/schedules")).at(-1).query);
+  expect(Object.fromEntries(params())).toMatchObject({ source: "ai", status: "confirmed", q: "회의", cursor: "20" });
+  await source.selectOption("ics");
+  await form.locator("[type=submit]").click();
+  await expect(page.locator("[data-detail-id]")).toHaveCount(1);
+  expect(params().has("cursor")).toBe(false);
+  await expect(source).toHaveValue("ics");
+  state.legacyExport = true;
+  const downloads = [];
+  page.on("download", (file) => downloads.push(file));
+  await page.locator("[data-ics-export]").click();
+  await expect(page.getByRole("alert")).toContainText("다운로드를 중단했습니다");
+  expect(downloads).toHaveLength(0);
+  state.legacyExport = false;
+  const download = page.waitForEvent("download");
+  await page.locator("[data-ics-export]").click();
+  await download;
+  const query = state.calls.find((call) => call.path.endsWith("/schedules.ics")).query;
+  expect(Object.fromEntries(new URLSearchParams(query))).toEqual({ from: params().get("from"), to: params().get("to"), source: "ics", timezone: params().get("timezone") });
+  expect(downloads).toHaveLength(1);
+  await form.locator("[data-clear-period]").click();
+  await expect(source).toHaveValue("");
+  await page.locator("[data-refresh-list]").click();
+  await expect(page.locator("[data-detail-id]")).toHaveCount(20);
+  expect(params().has("source")).toBe(false);
+  await noPageOverflow(page);
+});
+
+test("session expiry only shows valid current refresh timestamps", async ({ page }) => {
+  const state = await mockApi(page);
+  const expiry = "2030-06-12T08:30:45.123Z";
+  state.sessions.push({ ...state.sessions[0], family_id: "b", refresh_expires_at: "2030-02-30T08:00:00Z" },
+    { ...state.sessions[0], family_id: "c", is_current: true, refresh_expires_at: expiry });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await expect(page.locator(".schedule-item time")).toHaveCount(1);
+  await expect(page.locator(".schedule-item time")).toHaveAttribute("datetime", expiry);
+  await expect(page.locator(".schedule-item").filter({ hasText: "현재 세션" })).toContainText("현재 갱신 토큰 만료");
+});
+
+test("scoped history is on demand, rejects older and mixed results, retries and discards stale dialogs", async ({ page }) => {
+  const state = await mockApi(page);
+  const id = "12345678-1234-4567-890a-123456789abc";
+  const other = "12345678-1234-4567-890a-123456789abd";
+  state.schedules = [id, other].map((id) => ({ id, title: "일정", status: "confirmed", start_at: "2030-06-02T05:00:00Z" }));
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator("[data-detail-id]").first().click();
+  const history = page.locator("[data-schedule-history]");
+  const button = history.getByRole("button");
+  const requests = () => state.calls.filter((call) => call.path === "/v1/notify/notifications");
+  await expect(button).toBeEnabled();
+  expect(requests()).toHaveLength(0);
+  await button.press("Enter");
+  await expect(history).toContainText("확인할 수 없습니다");
+  const params = new URLSearchParams(requests()[0].query);
+  expect(params.get("schedule_id")).toBe(id);
+  expect(Date.parse(params.get("to")) - Date.parse(params.get("from"))).toBe(30 * 86400000);
+  const row = { schedule_id: id, channel: "<svg>", status: "sent", attempt_count: 2, scheduled_at: "2030-05-31T11:00:00Z" };
+  state.notificationHistoryStatus = 503;
+  await button.click();
+  await expect(history).toContainText("불러올 수 없습니다");
+  state.notificationHistoryStatus = 200;
+  state.historyPayload = { schedule_id: id, notifications: [row, { ...row, schedule_id: other }] };
+  await button.click();
+  await expect(history).toContainText("확인할 수 없습니다");
+  await expect(history).not.toContainText("sent");
+  state.historyPayload.notifications = [];
+  await button.click();
+  await expect(history).toContainText("기록이 없습니다");
+  state.historyPayload.notifications = [row];
+  await button.click();
+  await expect(history).toContainText("<svg> · sent");
+  await expect(history.locator("svg")).toHaveCount(0);
+  await expect(history).toContainText("시도 2회");
+  let release;
+  state.historyGate = new Promise((resolve) => { release = resolve; });
+  await button.click();
+  await expect(history).toContainText("불러오는 중");
+  await page.keyboard.press("Escape");
+  await page.locator("[data-detail-id]").last().click();
+  await expect(button).toHaveText("알림 기록 조회");
+  const response = page.waitForResponse((res) => res.url().includes("/notifications?"));
+  release();
+  await response;
+  await expect(history).not.toContainText("sent");
 });

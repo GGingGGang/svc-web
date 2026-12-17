@@ -784,3 +784,32 @@ svg {
     display: none;
   }
 }
+
+[data-period-form] {
+  flex-wrap: wrap;
+  flex-direction: row;
+  align-items: end;
+}
+[data-period-form] .field {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+dialog.form-card {
+  max-width: min(760px, 95vw);
+  overflow-wrap: anywhere;
+  color: inherit;
+}
+[data-schedule-history] {
+  margin: 16px 0;
+  padding-block: 12px;
+  border-block: 1px solid var(--border-soft);
+}
+[data-schedule-history] [role="status"] {
+  max-height: 32vh;
+  overflow-y: auto;
+}
+@media (max-width: 600px) {
+  [data-period-form] .field {
+    flex-basis: 100%;
+  }
+}
