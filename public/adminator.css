@@ -846,6 +846,51 @@ dialog.form-card {
 [data-schedule-history] .schedule-item {
   grid-template-columns: minmax(0, 1fr);
 }
+@media (max-width: 780px) {
+  .schedule-browser .schedule-table,
+  .schedule-browser .schedule-table tbody {
+    display: block;
+    min-width: 0;
+  }
+  .schedule-browser .schedule-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .schedule-browser .schedule-table tbody tr {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    gap: 5px 8px;
+    padding-block: 16px;
+    border-top: 1px solid var(--border-soft);
+  }
+  .schedule-browser .schedule-table td {
+    display: block;
+    border: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+  .schedule-browser .schedule-table td:nth-child(3),
+  .schedule-browser .schedule-table td:nth-child(4) {
+    grid-column: 2 / -1;
+    color: var(--t-muted);
+  }
+  .schedule-browser .schedule-table td:nth-child(5) {
+    grid-area: 1 / 3;
+  }
+  .schedule-browser .schedule-table td:last-child {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .schedule-browser .schedule-table td:last-child .field {
+    grid-column: 1 / -1;
+  }
+}
 @media (max-width: 600px) {
   .schedule-browser {
     padding: 14px;
