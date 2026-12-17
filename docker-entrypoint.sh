@@ -4,28 +4,26 @@ set -eu
 APP_VERSION="${APP_VERSION:-dev}"
 AUTH_BASE_PATH="${AUTH_BASE_PATH:-https://api.ggang.cloud/v1/auth}"
 SCHEDULE_BASE_PATH="${SCHEDULE_BASE_PATH:-https://api.ggang.cloud/v1/core}"
+NOTIFY_BASE_PATH="${NOTIFY_BASE_PATH:-https://api.ggang.cloud/v1/notify}"
 
 case "$APP_VERSION" in
   *[!A-Za-z0-9._-]*) echo "APP_VERSION may contain only letters, numbers, dot, underscore, and hyphen" >&2; exit 1 ;;
 esac
 
-case "$AUTH_BASE_PATH" in
-  https://*|/*) ;;
-  *) echo "AUTH_BASE_PATH must be an HTTPS URL or path" >&2; exit 1 ;;
-esac
+validate_api_path() {
+  case "$2" in
+    //*) echo "$1 must not be a protocol-relative URL" >&2; exit 1 ;;
+    https://[A-Za-z0-9]*|/*) ;;
+    *) echo "$1 must be an HTTPS URL or absolute path" >&2; exit 1 ;;
+  esac
+  case "$2" in
+    *[!A-Za-z0-9.:/_-]*) echo "$1 contains unsupported characters" >&2; exit 1 ;;
+  esac
+}
 
-case "$AUTH_BASE_PATH" in
-  *[!A-Za-z0-9.:/_-]*) echo "AUTH_BASE_PATH contains unsupported characters" >&2; exit 1 ;;
-esac
-
-case "$SCHEDULE_BASE_PATH" in
-  https://*|/*) ;;
-  *) echo "SCHEDULE_BASE_PATH must be an HTTPS URL or path" >&2; exit 1 ;;
-esac
-
-case "$SCHEDULE_BASE_PATH" in
-  *[!A-Za-z0-9.:/_-]*) echo "SCHEDULE_BASE_PATH contains unsupported characters" >&2; exit 1 ;;
-esac
+validate_api_path AUTH_BASE_PATH "$AUTH_BASE_PATH"
+validate_api_path SCHEDULE_BASE_PATH "$SCHEDULE_BASE_PATH"
+validate_api_path NOTIFY_BASE_PATH "$NOTIFY_BASE_PATH"
 
 mkdir -p /tmp/html /tmp/nginx/client_temp /tmp/nginx/proxy_temp /tmp/nginx/fastcgi_temp /tmp/nginx/uwsgi_temp /tmp/nginx/scgi_temp
 cp -R /usr/share/nginx/html/. /tmp/html/
@@ -37,7 +35,8 @@ window.appConfig = {
   serviceName: "web",
   version: "$APP_VERSION",
   authBasePath: "$AUTH_BASE_PATH",
-  scheduleBasePath: "$SCHEDULE_BASE_PATH"
+  scheduleBasePath: "$SCHEDULE_BASE_PATH",
+  notifyBasePath: "$NOTIFY_BASE_PATH"
 };
 EOF
 cat /tmp/html/mail-link-refresh.js >> /tmp/html/runtime-config.js

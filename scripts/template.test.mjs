@@ -29,6 +29,8 @@ test("entrypoint renders runtime files under tmp", async () => {
   const entrypoint = await readFile(join(root, "docker-entrypoint.sh"), "utf8");
   assert.match(entrypoint, /\/tmp\/html/);
   assert.match(entrypoint, /SCHEDULE_BASE_PATH/);
+  assert.match(entrypoint, /validate_api_path NOTIFY_BASE_PATH "\$NOTIFY_BASE_PATH"/);
+  assert.match(entrypoint, /notifyBasePath: "\$NOTIFY_BASE_PATH"/);
   assert.match(entrypoint, /A-Za-z0-9\.:\/_-/);
   assert.match(entrypoint, /exec nginx -c \/etc\/nginx\/nginx\.conf/);
 });
@@ -39,9 +41,12 @@ test("build script emits browser assets", async () => {
   await stat(join(dist, "index.html"));
   await stat(join(dist, "app.js"));
   await stat(join(dist, "ui.js"));
+  await stat(join(dist, "import-preview.js"));
   await stat(join(dist, "adminator.css"));
   await stat(join(dist, "vendors", "adminator", "LICENSE.txt"));
   await stat(join(dist, "runtime-config.js"));
+  const config = await readFile(join(dist, "runtime-config.js"), "utf8");
+  assert.match(config, /notifyBasePath: "https:\/\/api\.ggang\.cloud\/v1\/notify"/);
 });
 
 test("browser helpers read config and format service status", async () => {
