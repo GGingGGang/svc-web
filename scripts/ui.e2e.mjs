@@ -75,7 +75,8 @@ async function mockApi(page) {
     if (url.pathname === "/v1/notify/notifications") {
       if (url.searchParams.get("view") === "upcoming") {
         if (state.upcomingGate) await state.upcomingGate;
-        if (state.upcomingStatus) return route.fulfill({ status: state.upcomingStatus, json: { error: "upcoming_incomplete" } });
+        if (state.upcomingStatus) return route.fulfill({ status: state.upcomingStatus,
+          json: { error: state.upcomingStatus === 400 ? "invalid_cursor" : "upcoming_incomplete" } });
         return route.fulfill({ status: 200, json: state.upcomingPayload ?? reminderPreview([]) });
       }
       if (state.historyGate) await state.historyGate;
@@ -713,7 +714,7 @@ test("planning defaults follow the account while chosen date and time zone stay 
   const input = (name) => panel.locator('[name="' + name + '"]');
   const writes = () => state.calls.filter((c) => c.path === "/v1/auth/account/planning" && c.method === "PUT");
   await panel.locator("summary").click();
-  await expect(panel.locator("[data-plan-summary]")).toHaveText("11:00 – 16:00 · 35분");
+  await expect(panel.locator("[data-plan-summary]")).toHaveText("매일 · 11:00 – 16:00 · 35분");
   await expect(input("duration_minutes")).toHaveValue("35");
   await input("date").fill("2031-05-12");
   await input("timezone").fill("Europe/London");
@@ -724,9 +725,20 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await expect(panel.locator("[data-plan-feedback]")).toContainText("조회 구간 안에");
   expect(writes()).toHaveLength(0);
   await input("duration_minutes").fill("25");
+  const days = panel.locator(".planning-days button");
+  await expect(days).toHaveCount(7);
+  await panel.locator('[data-days="6,7"]').click();
+  await days.nth(5).click();
+  await days.nth(6).press("Space");
+  await panel.locator("[data-plan-save]").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("요일을 하나 이상");
+  await expect(days.first()).toBeFocused();
+  expect(writes()).toHaveLength(0);
+  await panel.locator('[data-days="1,2,3,4,5"]').click();
   await panel.locator("[data-plan-save]").click();
   await expect(panel.locator("[data-plan-feedback]")).toContainText("계정에 저장");
-  expect(writes().map((c) => c.body)).toEqual([{ start_time: "10:30", end_time: "11:00", duration_minutes: 25 }]);
+  expect(writes().map((c) => c.body)).toEqual([{ start_time: "10:30", end_time: "11:00", duration_minutes: 25,
+    weekdays: [1, 2, 3, 4, 5] }]);
   expect(writes()[0].headers.authorization).toBe("Bearer test-access");
   await expect(input("date")).toHaveValue("2031-05-12");
   await expect(input("timezone")).toHaveValue("Europe/London");
@@ -736,6 +748,8 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await panel.locator("summary").click();
   await expect(input("duration_minutes")).toHaveValue("25");
   await panel.locator("[data-plan-toggle]").click();
+  await expect(panel.locator("[data-plan-summary]")).toHaveText("평일 · 10:30 – 11:00 · 25분");
+  await expect(days.last()).toHaveAttribute("aria-pressed", "false");
   page.once("dialog", (dialog) => dialog.dismiss());
   await panel.locator("[data-plan-reset]").click();
   expect(writes()).toHaveLength(1);
@@ -743,6 +757,7 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await panel.locator("[data-plan-reset]").click();
   await expect(panel.locator("[data-plan-feedback]")).toContainText("초기화했습니다");
   expect(writes()[1].body).toEqual({ reset: true });
+  await expect(panel.locator('.planning-days [aria-pressed="true"]')).toHaveCount(7);
   await expect(input("duration_minutes")).toHaveValue("25");
   await panel.locator("[data-plan-apply]").click();
   await expect(input("duration_minutes")).toHaveValue("60");
@@ -910,6 +925,117 @@ test("upcoming preview uses account time, marks quiet hours and opens the right 
   expect(state.calls.filter((call) => call.path.startsWith("/v1/notify") && call.method !== "GET")).toHaveLength(0);
   await page.keyboard.press("Escape");
   await noPageOverflow(page);
+});
+
+function previewPage(first, count, cursor, scope = {}) {
+  return reminderPreview(Array.from({ length: count }, (_, i) => {
+    const id = "12345678-1234-4567-890a-" + String(first + i).padStart(12, "0");
+    return { id, dispatch_id: id };
+  }), { has_more: Boolean(cursor), next_cursor: cursor, ...scope });
+}
+
+test("upcoming pages navigate equal times, reject stale boundaries and recover from an expired cursor", async ({ page }) => {
+  const state = await mockApi(page);
+  const first = "a".repeat(86);
+  const second = "b".repeat(86);
+  state.upcomingPayload = previewPage(1, 100, first);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const content = page.locator("[data-history-results]");
+  const nav = content.locator("[data-preview-pages]");
+  const next = nav.locator("[data-page-action=next]");
+  const again = nav.locator("[data-page-action=first]");
+  const latest = () => Object.fromEntries(new URLSearchParams(
+    state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1).query));
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  await page.locator('[data-history-window="upcoming"]').click();
+  await expect(content).toContainText("1페이지 · 예정 알림 100건");
+  await expect(content.locator("li")).toHaveCount(100);
+  expect(await content.innerHTML()).not.toContain(first);
+  await expect(again).toBeHidden();
+  await noPageOverflow(page);
+  for (const rejected of [
+    previewPage(100, 2, null),
+    previewPage(101, 100, first),
+    previewPage(101, 2, null, { timezone: "America/New_York" }),
+    previewPage(101, 2, null, { from: "2030-06-02T00:00:00.000Z", to: "2030-07-02T00:00:00.000Z" }),
+  ]) {
+    state.upcomingPayload = rejected;
+    const arrived = page.waitForResponse((resp) => resp.url().includes("cursor="));
+    await next.click();
+    await arrived;
+    await expect(nav).toContainText("현재 목록은 유지");
+    await expect(content).toContainText("1페이지 · 예정 알림 100건");
+    expect(latest()).toEqual({ view: "upcoming", days: "30", limit: "100", cursor: first });
+  }
+  state.upcomingPayload = previewPage(101, 100, second);
+  await next.click();
+  await expect(content).toContainText("2페이지 · 예정 알림 100건");
+  await expect(content.locator(".upcoming-overview")).toBeFocused();
+  state.upcomingPayload = previewPage(201, 1, null);
+  await next.click();
+  await expect(content).toContainText("3페이지 · 예정 알림 1건");
+  expect(latest().cursor).toEqual(second);
+  await expect(next).toHaveCount(0);
+  await expect(again).toBeVisible();
+  state.upcomingPayload = previewPage(101, 100, second);
+  await nav.locator("[data-page-action=back]").click();
+  await expect(content).toContainText("2페이지 · 예정 알림 100건");
+  expect(latest().cursor).toEqual(first);
+  state.upcomingStatus = 400;
+  await next.click();
+  await expect(nav).toContainText("조회 시간이 만료");
+  await expect(content.locator("li")).toHaveCount(100);
+  state.upcomingStatus = null;
+  state.upcomingPayload = reminderPreview([]);
+  await again.click();
+  await expect(content).toContainText("예정된 알림이 없습니다");
+  expect(latest().cursor).toBeUndefined();
+  await noPageOverflow(page);
+});
+
+test("upcoming pages retain schedule scope and ignore a delayed page after switching tabs", async ({ page }) => {
+  const state = await mockApi(page);
+  const cursor = "c".repeat(86);
+  const scope = { schedule_id: previewSchedule };
+  state.schedules = [{ id: previewSchedule, status: "confirmed", title: "발표", start_at: "2030-06-01T14:10:00Z" }];
+  state.upcomingPayload = previewPage(1, 100, cursor);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const content = page.locator("[data-history-results]");
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  await page.locator('[data-history-window="upcoming"]').click();
+  await content.locator("[data-detail-id]").first().click();
+  const section = page.locator("[data-schedule-upcoming]");
+  state.upcomingPayload = previewPage(1, 100, cursor, scope);
+  await section.getByRole("button").first().click();
+  await expect(section).toContainText("1페이지 · 예정 알림 100건");
+  state.upcomingPayload = previewPage(101, 1, null);
+  await section.locator("[data-page-action=next]").click();
+  await expect(section).toContainText("현재 목록은 유지");
+  state.upcomingPayload = previewPage(101, 1, null, scope);
+  await section.locator("[data-page-action=next]").click();
+  await expect(section).toContainText("2페이지 · 예정 알림 1건");
+  const request = state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1);
+  expect(Object.fromEntries(new URLSearchParams(request.query))).toEqual({
+    view: "upcoming", days: "30", limit: "100", cursor, ...scope,
+  });
+  await noPageOverflow(page);
+  await page.keyboard.press("Escape");
+  let release;
+  state.upcomingGate = new Promise((resolve) => { release = resolve; });
+  state.upcomingPayload = previewPage(101, 1, null);
+  await content.locator("[data-page-action=next]").click();
+  await expect(content.locator("[data-page-action=next]")).toBeDisabled();
+  await page.locator('[data-history-window="recent"]').click();
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  const arrived = page.waitForResponse((resp) => resp.url().includes("cursor="));
+  release();
+  await arrived;
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  await expect(content.locator("[data-preview-pages]")).toHaveCount(0);
 });
 
 test("upcoming failure, old responses and a delayed preview cannot replace recent history", async ({ page }) => {
@@ -2110,4 +2236,229 @@ test("week review does not reuse results or pending requests across accounts", a
   await panel.locator("[data-date]").first().click();
   await expect(panel).toContainText("확정 0개");
   expect(calls).toBe(2);
+});
+
+async function openMove(page, overrides = {}) {
+  const state = await mockApi(page);
+  const item = {
+    id: previewSchedule, revision: 4, title: "주간 보고", status: "confirmed", timezone: "Asia/Seoul",
+    start_at: "2030-06-04T01:00:00Z", end_at: "2030-06-04T01:45:00Z", ...overrides,
+  };
+  state.schedules = [item];
+  state.planning = { start_time: "10:00", end_time: "17:00", duration_minutes: 60 };
+  state.upcomingPayload = reminderPreview([{}], { schedule_id: item.id });
+  const attempts = [];
+  const queries = [];
+  await page.route(apiOrigin + "/v1/core/schedules/availability?*", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+    query.duration_minutes = Number(query.duration_minutes);
+    query.moving_revision = Number(query.moving_revision);
+    queries.push(query);
+    if (state.searchGate) await state.searchGate;
+    const slot = (hour) => {
+      const start = query.date + "T" + String(hour).padStart(2, "0") + ":00:00Z";
+      return {
+        start_at: start, end_at: new Date(Date.parse(start) + query.duration_minutes * 60000).toISOString(),
+        available_until: new Date(Date.parse(start) + 3600000).toISOString(),
+      };
+    };
+    const slots = item.timezone ? [slot(1), slot(4)] : [slot(13)];
+    if (state.oldCore) delete query.moving_id;
+    return route.fulfill({ json: { ...query, slots } });
+  });
+  await page.route(apiOrigin + "/v1/core/schedules/" + item.id + "/reschedule", async (route) => {
+    const request = route.request();
+    if (request.method() !== "POST") return route.fallback();
+    const body = request.postDataJSON();
+    attempts.push({ headers: request.headers(), body });
+    if (state.moveGate) await state.moveGate;
+    if (state.moveFailure === "lost") return route.abort("failed");
+    if (state.moveFailure) return route.fulfill(state.moveFailure);
+    const duration = Date.parse(item.end_at) - Date.parse(item.start_at);
+    item.start_at = body.start_at;
+    if (item.end_at) item.end_at = new Date(Date.parse(item.start_at) + duration).toISOString();
+    item.revision++;
+    return route.fulfill({ json: { ...item, reminders: state.reminders } });
+  });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator("[data-detail-id]").first().click();
+  const panel = page.locator(".move-schedule");
+  await panel.locator("summary").press("Enter");
+  await expect(panel.locator("[name=start_time]")).toHaveValue("10:00");
+  await page.clock.fastForward(5000);
+  return {
+    state, attempts, queries, item, panel,
+    search: panel.locator("[data-move-form] button"), choice: panel.locator("[data-move-options] button"),
+    confirm: panel.locator("[data-move-confirm]"),
+  };
+}
+
+test("reschedule preserves duration and reminders, confirms once and refreshes previews", async ({ page }, testInfo) => {
+  const { state, panel, attempts, queries, confirm, choice, search } = await openMove(page, { series_id: previewSchedule });
+  const upcoming = page.locator("[data-schedule-upcoming]");
+  await upcoming.getByRole("button").first().click();
+  await expect(upcoming).toContainText("방해 금지로 건너뛸 예정");
+  await expect(panel).toContainText("이번 회차만 이동");
+  expect(queries).toHaveLength(0);
+  await search.click();
+  await expect(choice).toHaveCount(1);
+  expect(queries[0]).toEqual({
+    moving_id: previewSchedule, moving_revision: 4, date: "2030-06-04", timezone: "Asia/Seoul",
+    start_time: "10:00", end_time: "17:00", duration_minutes: 45,
+  });
+  await choice.press("Enter");
+  await expect(panel).toContainText("변경 전");
+  await expect(panel).toContainText("13:45");
+  await expect(panel).toContainText("알림 시각을 다시 계산");
+  await panel.locator("[data-move-cancel]").click();
+  await choice.click();
+  await panel.screenshot({ path: testInfo.outputPath("move.png"), animations: "disabled" });
+  expect(attempts).toHaveLength(0);
+  expect(await page.locator("dialog").evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  let release;
+  state.moveGate = new Promise((resolve) => { release = resolve; });
+  await confirm.press("Enter");
+  await expect(confirm).toBeDisabled();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => attempts.length).toBe(1);
+  release();
+  await expect(page.locator("dialog")).toContainText("일정을 옮겼습니다");
+  await expect(page.locator("dialog")).toContainText("주간 보고");
+  await expect(upcoming).toContainText("방해 금지로 건너뛸 예정");
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0].headers["if-match"]).toBe('"4"');
+  expect(attempts[0].headers["idempotency-key"]).toBeTruthy();
+  expect(attempts[0].body).toEqual({ start_at: "2030-06-04T04:00:00Z" });
+  expect(state.calls.filter((call) => call.path === "/v1/notify/notifications" && call.query.includes("schedule_id"))).toHaveLength(2);
+  await expect(page.locator("[data-clone-schedule]")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-detail-id]")).toBeVisible();
+});
+
+test("reschedule rejects old availability and reuses one key after an uncertain legacy move", async ({ page }) => {
+  const { state, panel, attempts, queries, confirm, choice, search, item } = await openMove(page, { end_at: null, timezone: null });
+  await expect(panel).toContainText("UTC · 30분");
+  state.oldCore = true;
+  await search.click();
+  await expect(panel).toContainText("조회 조건과 맞지 않는 결과");
+  await expect(choice).toHaveCount(0);
+  state.oldCore = false;
+  await search.click();
+  await choice.click();
+  expect(queries[1].duration_minutes).toBe(30);
+  await expect(panel).toContainText("종료 없음 유지");
+  state.moveFailure = "lost";
+  await confirm.click();
+  await expect(confirm).toHaveText("같은 요청 다시 시도");
+  await page.keyboard.press("Escape");
+  await page.locator("[data-detail-id]").first().click();
+  await panel.locator("summary").click();
+  await expect(confirm).toHaveText("같은 요청 다시 시도");
+  state.moveFailure = null;
+  await confirm.click();
+  await expect(page.locator("dialog")).toContainText("일정을 옮겼습니다");
+  expect(attempts[0].headers["idempotency-key"]).toEqual(attempts[1].headers["idempotency-key"]);
+  expect(attempts[1].body).toEqual({ start_at: "2030-06-04T13:00:00Z" });
+  expect(item.end_at).toBeNull();
+});
+
+test("reschedule handles concurrent bookings, stale revisions and unsupported moves", async ({ page }) => {
+  const { state, item, panel, attempts, search, choice, confirm } = await openMove(page);
+  for (const [status, code, message] of [[409, "slot_unavailable", "다른 일정이 생겼습니다"], [422, "move_unchanged", "원래 시각과 같습니다"], [412, "", "일정이 변경되었습니다"]]) {
+    state.moveFailure = { status, json: { code } };
+    await search.click();
+    await choice.click();
+    await confirm.click();
+    await expect(panel).toContainText(message);
+  }
+  item.revision = 5;
+  await panel.locator("[data-move-refresh]").click();
+  await expect(page.locator("dialog")).toContainText("최신 일정을 불러왔습니다");
+  await panel.locator("summary").click();
+  await expect(panel.locator("[name=start_time]")).toHaveValue("10:00");
+  state.moveFailure = { status: 422, json: { code: "move_not_supported" } };
+  await search.click();
+  await choice.click();
+  await confirm.click();
+  await expect(panel).toContainText("이 일정은 이동할 수 없습니다");
+  expect(attempts.at(-1).headers["if-match"]).toBe('"5"');
+});
+
+test("reschedule from a weekly conflict refreshes the chart and list after confirmation", async ({ page }) => {
+  const { state, item, panel, search, confirm, choice } = await openMove(page);
+  await page.keyboard.press("Escape");
+  state.weekReview = (query) => {
+    const json = emptyWeek(query);
+    if (item.revision === 4) {
+      const other = { ...item, id: "655343b3-db55-4476-9dd5-2a711578eb10", title: "다른 일정" };
+      Object.assign(json.days.find((day) => day.date === "2030-06-04"), {
+        confirmed_count: 2, busy_minutes: 45, overlap_minutes: 45, conflicts: [item, other],
+      });
+    } else {
+      Object.assign(json.days.find((day) => day.date === "2030-06-04"), { confirmed_count: 2, busy_minutes: 90 });
+    }
+    return { json };
+  };
+  await navigate(page, "dashboard");
+  const chart = page.locator(".week-review");
+  await chart.getByRole("button", { name: "주간 보고 일정 상세" }).click();
+  await panel.locator("summary").click();
+  await expect(panel.locator("[name=start_time]")).toHaveValue("10:00");
+  await search.click();
+  await choice.click();
+  const listCount = () => state.calls.filter((call) => call.path === "/v1/core/schedules" && call.method === "GET").length;
+  const baseline = listCount();
+  await confirm.click();
+  await expect(page.locator("dialog")).toContainText("일정을 옮겼습니다");
+  await expect.poll(listCount).toBeGreaterThan(baseline);
+  await page.keyboard.press("Escape");
+  await expect(chart.locator("[data-detail-id]")).toHaveCount(0);
+  await expect(chart).toContainText("1시간 30분");
+  await expect(chart).toContainText("그중 겹침 0분");
+});
+
+test("reschedule drops stale results and removes an inaccessible schedule", async ({ page }) => {
+  const { state, panel, queries, search, confirm, choice } = await openMove(page);
+  let release;
+  state.searchGate = new Promise((resolve) => { release = resolve; });
+  await search.click();
+  await expect.poll(() => queries.length).toBe(1);
+  await panel.locator("[name=end_time]").fill("16:00");
+  await expect(search).toBeEnabled();
+  release();
+  await expect(choice).toHaveCount(0);
+  await search.click();
+  await choice.click();
+  state.moveFailure = { status: 404, json: { error: "not found" } };
+  await confirm.click();
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await expect(page.locator('[data-detail-id="' + previewSchedule + '"]')).toHaveCount(0);
+});
+
+test("reschedule response after navigation and logout cannot replace the new account", async ({ page }) => {
+  const { state, search, choice, confirm, attempts } = await openMove(page);
+  await search.click();
+  await choice.click();
+  let release;
+  state.moveGate = new Promise((resolve) => { release = resolve; });
+  await confirm.click();
+  await expect.poll(() => attempts.length).toBe(1);
+  await page.evaluate(() => { location.hash = "dashboard"; });
+  await expect(page.locator("dialog")).toHaveCount(0);
+  const logout = page.locator("[data-logout]");
+  if (!(await logout.isVisible())) await page.locator("button[data-menu-toggle]").first().click();
+  await logout.click();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  state.schedules = [];
+  await login(page, "second@example.test");
+  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  const result = page.waitForResponse((response) => response.url().endsWith("/reschedule"));
+  release();
+  await result;
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await expect(page.locator("[data-view]")).not.toContainText("주간 보고");
+  expect(attempts).toHaveLength(1);
 });

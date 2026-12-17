@@ -30,6 +30,20 @@ test("availability defaults use the display date and round forward or advance to
   assert.deepEqual(at("2030-06-03T16:00:00Z"), { ...query, duration_minutes: 60 });
 });
 
+test("suggest a preferred weekday across year-end, time zones and DST, retaining explicit hours", () => {
+  const hours = { start_time: "08:05", end_time: "17:00", duration_minutes: 30 };
+  const at = (timezone, instant, weekdays) => initialWindow(timezone, Date.parse(instant), { ...hours, weekdays });
+  const weekdays = [1, 2, 3, 4, 5];
+  assert.deepEqual(at("Asia/Seoul", "2027-12-31T08:30:00Z", weekdays),
+    { ...hours, date: "2028-01-03", timezone: "Asia/Seoul" });
+  assert.equal(at("America/New_York", "2027-03-12T22:30:00Z", weekdays).date, "2027-03-15");
+  assert.equal(at("UTC", "2027-12-26T17:00:00Z", [7]).date, "2028-01-02");
+  assert.equal(at("UTC", "2027-12-26T11:20:00Z", [6, 7]).start_time, "11:30");
+  for (const invalid of [[], [8], [1, 1], ["1"], false]) {
+    assert.equal(at("UTC", "2027-12-26T11:20:00Z", invalid).date, "2027-12-26");
+  }
+});
+
 test("personal hours preserve a precise start, adjust for today, and reject a malformed profile", () => {
   const hours = { start_time: "08:05", end_time: "12:00", duration_minutes: 30 };
   const at = (time, value = hours) => initialWindow("UTC", Date.parse("2030-12-31T" + time + ":00Z"), value);

@@ -164,8 +164,8 @@ export class AuthClient {
     return this.sessionRequest("/account/planning");
   }
 
-  savePlanningDefaults({ start_time, end_time, duration_minutes }) {
-    return this.sessionRequest("/account/planning", "PUT", { start_time, end_time, duration_minutes });
+  savePlanningDefaults({ start_time, end_time, duration_minutes, weekdays }) {
+    return this.sessionRequest("/account/planning", "PUT", { start_time, end_time, duration_minutes, weekdays });
   }
 
   resetPlanningDefaults() {
@@ -320,9 +320,23 @@ export class ScheduleClient {
     return this.request(`/week-review?${query}`, { signal });
   }
 
-  availability({ date, timezone, start_time, end_time, duration_minutes }, signal) {
+  availability({ date, timezone, start_time, end_time, duration_minutes, moving_id, moving_revision }, signal) {
     const query = new URLSearchParams({ date, timezone, start_time, end_time, duration_minutes });
+    if (moving_id !== undefined || moving_revision !== undefined) {
+      if (!moving_id || !Number.isSafeInteger(moving_revision) || moving_revision < 1) throw new Error("Invalid moving schedule");
+      query.set("moving_id", moving_id);
+      query.set("moving_revision", moving_revision);
+    }
     return this.request(`/availability?${query}`, { signal });
+  }
+
+  reschedule(id, startAt, revision, key) {
+    if (!key || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid reschedule request");
+    return this.request(`/${encodeURIComponent(id)}/reschedule`, {
+      method: "POST",
+      body: JSON.stringify({ start_at: startAt }),
+      headers: { "If-Match": `"${revision}"`, "Idempotency-Key": key },
+    });
   }
 
   listPage({ from, to, status, source, q, timezone, cursor, limit = 20 } = {}) {
@@ -466,17 +480,18 @@ export class NotifyClient {
     if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
     return this.request(`/notifications?${query}`);
   }
-  async upcoming(scheduleId) {
+  async upcoming(scheduleId, position) {
     const query = new URLSearchParams({ view: "upcoming", days: "30", limit: "100" });
     if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
+    if (position) query.set("cursor", position.cursor);
     const result = await this.request(`/notifications?${query}`);
-    return validateUpcoming(result, scheduleId);
+    return validateUpcoming(result, scheduleId, position);
   }
 }
 
 // Old notify versions may return a successful history response for an unfamiliar view.
 // Only display a preview when the response confirms the requested window and scope.
-function validateUpcoming(result, scheduleId) {
+function validateUpcoming(result, scheduleId, position) {
   const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const invalid = () => { throw new Error("예정 알림의 조회 범위와 내용을 확인할 수 없습니다."); };
   const instant = (value) => {
@@ -486,13 +501,18 @@ function validateUpcoming(result, scheduleId) {
   if (result?.view !== "upcoming" || result.schedule_id !== scheduleId || typeof result.has_more !== "boolean"
       || !Array.isArray(result.notifications) || result.notifications.length > 100
       || (result.has_more && result.notifications.length !== 100)
+      || (result.has_more && result.next_cursor === null)
+      || (result.next_cursor != null && (!result.has_more || typeof result.next_cursor !== "string"
+        || !/^[A-Za-z0-9_-]{16,512}$/.test(result.next_cursor)))
       || typeof result.timezone !== "string" || !result.timezone.trim()) invalid();
+  if (position && (result.from !== position.from || result.to !== position.to
+      || result.timezone !== position.timezone || result.next_cursor === position.cursor)) invalid();
   try { new Intl.DateTimeFormat("ko-KR", { timeZone: result.timezone }); } catch { invalid(); }
   const start = instant(result.from);
   const end = instant(result.to);
   if (end - start !== 30 * 86400000) invalid();
-  const seen = new Set();
-  let last;
+  const seen = new Set(position ? [position.dispatch_id] : []);
+  let last = position;
   for (const row of result.notifications) {
     if (!row || typeof row.schedule_id !== "string" || typeof row.dispatch_id !== "string"
         || !uuid.test(row.schedule_id) || !uuid.test(row.dispatch_id) || row.id !== row.dispatch_id
@@ -507,7 +527,7 @@ function validateUpcoming(result, scheduleId) {
     )) invalid();
     const at = instant(row.scheduled_at);
     if (at < start || at >= end || (last && (row.scheduled_at < last.scheduled_at
-        || (row.scheduled_at === last.scheduled_at && row.dispatch_id < last.dispatch_id)))) invalid();
+        || (row.scheduled_at === last.scheduled_at && row.dispatch_id <= last.dispatch_id)))) invalid();
     last = row;
     seen.add(row.dispatch_id);
   }

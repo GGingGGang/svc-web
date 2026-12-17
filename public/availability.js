@@ -38,7 +38,21 @@ export function orderedFoldTimes(values) {
 }
 
 const defaultHours = { start_time: "09:00", end_time: "18:00", duration_minutes: 60 };
+const allDays = [1, 2, 3, 4, 5, 6, 7];
+const dayNames = ["월", "화", "수", "목", "금", "토", "일"];
 const minutes = (text) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
+
+function validWeekdays(days) {
+  return Array.isArray(days) && days.length >= 1 && days.length <= 7
+    && days.every((day) => allDays.includes(day)) && new Set(days).size === days.length;
+}
+
+function describeWeekdays(days) {
+  if (days.length === 7) return "매일";
+  if (days.join() === "1,2,3,4,5") return "평일";
+  if (days.join() === "6,7") return "주말";
+  return days.map((day) => dayNames[day - 1]).join("·");
+}
 
 export function validHours(value) {
   const time = (text) => typeof text === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text);
@@ -51,10 +65,13 @@ export function initialWindow(timezone, now = Date.now(), preferences = defaultH
   const local = clock(timezone).wall(now);
   const day = Date.parse(local.slice(0, 10) + "T00:00Z");
   const next = Math.ceil((Date.parse(local + "Z") - day + 1000) / (15 * minute)) * 15;
-  const tomorrow = next + duration_minutes > minutes(end_time);
-  const start = tomorrow ? minutes(start_time) : Math.max(minutes(start_time), next);
+  const weekdays = validWeekdays(preferences?.weekdays) ? preferences.weekdays : allDays;
+  let offset = next + duration_minutes > minutes(end_time) ? 1 : 0;
+  // Work with date labels, not 24-hour increments on local midnight through DST.
+  while (!weekdays.includes(new Date(day + offset * 86400000).getUTCDay() || 7)) offset++;
+  const start = offset > 0 ? minutes(start_time) : Math.max(minutes(start_time), next);
   return {
-    date: new Date(day + (tomorrow ? 86400000 : 0)).toISOString().slice(0, 10),
+    date: new Date(day + offset * 86400000).toISOString().slice(0, 10),
     timezone, start_time: new Date(start * minute).toISOString().slice(11, 16),
     end_time, duration_minutes,
   };
@@ -93,7 +110,7 @@ export function checkedSlots(payload, query) {
   });
 }
 
-function failureMessage(error) {
+export function failureMessage(error) {
   if (error.cause === "invalid_slots") return invalidResult;
   if (error.code === "availability_limit_exceeded") return "확정 일정이 1,000건을 넘습니다. 조회 범위를 줄여 주세요.";
   if (error.code === "nonexistent_local_time") return "시간대 변경으로 존재하지 않는 시각입니다. 다른 시작·종료 시각을 선택하세요.";
@@ -140,7 +157,16 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
       <button type="button" data-plan-toggle aria-expanded="false" aria-controls="planning-actions">내 기본 시간</button>
       <span data-plan-summary></span>
       <div id="planning-actions" hidden>
-        <p>조회 시작·종료와 필요한 시간을 계정에 저장합니다. 날짜와 시간대는 바뀌지 않습니다.</p>
+        <p>조회 시작·종료, 필요한 시간과 선호 요일을 계정에 저장합니다. 직접 선택한 날짜와 시간대는 유지합니다.</p>
+        <fieldset class="planning-weekdays">
+          <legend>처음 제안할 요일</legend>
+          <div class="planning-days"></div>
+          <div class="planning-shortcuts">
+            <button type="button" data-days="1,2,3,4,5">평일</button>
+            <button type="button" data-days="6,7">주말</button>
+            <button type="button" data-days="1,2,3,4,5,6,7">매일</button>
+          </div>
+        </fieldset>
         <div class="planning-buttons">
           <button type="button" class="btn btn-secondary" data-plan-apply>기본 시간 적용</button>
           <button type="button" class="btn btn-secondary" data-plan-save>현재 값 저장</button>
@@ -178,6 +204,25 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
   const apply = panel.querySelector("[data-plan-apply]");
   const save = panel.querySelector("[data-plan-save]");
   const restore = panel.querySelector("[data-plan-reset]");
+  const weekdayInputs = actions.querySelector(".planning-weekdays");
+  const dayButtons = allDays.map((day) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = dayNames[day - 1];
+    button.setAttribute("aria-label", dayNames[day - 1] + "요일");
+    button.setAttribute("aria-pressed", "true");
+    button.addEventListener("click", () => {
+      button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+      feedback.textContent = "현재 값 저장을 누르면 선택한 요일을 적용합니다.";
+    });
+    weekdayInputs.querySelector(".planning-days").append(button);
+    return button;
+  });
+  const selectDays = (days) => dayButtons.forEach((button, i) => button.setAttribute("aria-pressed", String(days.includes(i + 1))));
+  for (const button of weekdayInputs.querySelectorAll("[data-days]")) button.addEventListener("click", () => {
+    selectDays(button.dataset.days.split(",").map(Number));
+    feedback.textContent = "현재 값 저장을 누르면 선택한 요일을 적용합니다.";
+  });
   let preferences;
   let defaultRequest = false;
   let touched = false;
@@ -190,24 +235,34 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
     if (defaultRequest || !panel.isConnected || !isCurrent()) return;
     const fields = Object.fromEntries(new FormData(form));
     fields.duration_minutes = Number(fields.duration_minutes);
+    fields.weekdays = allDays.filter((day) => dayButtons[day - 1].getAttribute("aria-pressed") === "true");
+    if (action === "save" && !fields.weekdays.length) {
+      feedback.textContent = "요일을 하나 이상 선택하세요.";
+      dayButtons[0].focus();
+      return;
+    }
     if (action === "save" && !validHours(fields)) {
       feedback.textContent = "조회 구간 안에 필요한 시간(1~720분)이 들어가도록 입력하세요.";
       return;
     }
-    if (action === "reset" && !confirm("다른 기기에도 적용되는 기본 시간을 09:00~18:00, 60분으로 초기화할까요?")) return;
+    if (action === "reset" && !confirm("다른 기기에도 적용되는 기본 시간을 매일 09:00~18:00, 60분으로 초기화할까요?")) return;
     defaultRequest = true;
-    apply.disabled = save.disabled = restore.disabled = true;
+    apply.disabled = save.disabled = restore.disabled = weekdayInputs.disabled = true;
     feedback.textContent = action === "load" ? "기본 시간을 불러오는 중…" : "기본 시간을 저장하는 중…";
     try {
       const value = await (action === "load" ? auth.getPlanningDefaults()
         : action === "save" ? auth.savePlanningDefaults(fields) : auth.resetPlanningDefaults());
       if (!isCurrent() || !panel.isConnected) return;
       if (!validHours(value) || !value.timezone || typeof value.timezone !== "string") throw new Error("invalid_defaults");
+      const days = value.weekdays === undefined ? allDays : value.weekdays;
+      if (!validWeekdays(days)) throw new Error("invalid_weekdays");
       clock(value.timezone);
       const expected = action === "reset" ? defaultHours : fields;
-      if (action !== "load" && Object.keys(defaultHours).some((key) => value[key] !== expected[key])) throw new Error("unexpected_defaults");
-      preferences = value;
-      summary.textContent = `${value.start_time} – ${value.end_time} · ${value.duration_minutes}분`;
+      if (action !== "load" && (Object.keys(defaultHours).some((key) => value[key] !== expected[key])
+          || days.join() !== (expected.weekdays || allDays).join())) throw new Error("unexpected_defaults");
+      preferences = { ...value, weekdays: days };
+      selectDays(days);
+      summary.textContent = `${describeWeekdays(days)} · ${value.start_time} – ${value.end_time} · ${value.duration_minutes}분`;
       if (action === "load" && !touched && !pending && panel.open) {
         // An explicit date from the dashboard must not advance to tomorrow.
         if (dateSelected) applyHours(value);
@@ -228,7 +283,7 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
     } finally {
       defaultRequest = false;
       apply.textContent = preferences ? "기본 시간 적용" : "다시 불러오기";
-      apply.disabled = save.disabled = restore.disabled = false;
+      apply.disabled = save.disabled = restore.disabled = weekdayInputs.disabled = false;
     }
   };
   toggle.addEventListener("click", () => {
@@ -239,6 +294,7 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
     if (!preferences) return void updatePreferences("load");
     touched = true;
     applyHours(preferences);
+    selectDays(preferences.weekdays);
     feedback.textContent = "선택한 날짜와 시간대에 기본 시간을 적용했습니다.";
   });
   save.addEventListener("click", () => void updatePreferences("save"));

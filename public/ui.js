@@ -9,6 +9,7 @@ import {
 } from "./app.js?v=dev";
 import { availabilityPanel, orderedFoldTimes } from "./availability.js?v=dev";
 import { weekReviewPanel } from "./week-review.js?v=dev";
+import { reschedulePanel } from "./reschedule.js?v=dev";
 
 const icon = (path) =>
   `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`;
@@ -328,7 +329,13 @@ function scheduleNotifications(id, notifications, isCurrent, upcoming) {
         button.textContent = "다시 시도";
         return;
       }
-      if (upcoming) result.innerHTML = upcomingView(payload, false);
+      if (upcoming) {
+        const display = (page) => {
+          result.innerHTML = upcomingView(page, false);
+          bindPreviewPages(result, page, notifications, id, isCurrent, display);
+        };
+        display({ ...payload, positions: [] });
+      }
       else result.innerHTML = rows.length ? `<ul class="schedule-list notification-list">${rows.map((row) => {
         const date = new Date(row.scheduled_at || row.created_at);
         const time = Number.isFinite(date.getTime()) ? date.toLocaleString("ko-KR", { timeZone: displayTimezone }) : "시각 미상";
@@ -361,18 +368,64 @@ function previewDescription(item) {
   return `${channel} · <span class="${item.quiet_hours_match ? "quiet-match" : ""}">${description}</span>`;
 }
 
+// Keep only page boundaries in memory. Each page is fetched again so cancelled
+// reminders are not restored from a stale browser cache when navigating back.
+function bindPreviewPages(container, page, client, scheduleId, isCurrent, display) {
+  const navigation = container?.querySelector("[data-preview-pages]");
+  if (!navigation) return;
+  const buttons = navigation.querySelectorAll("button");
+  const status = navigation.querySelector("[role=status]");
+  const active = () => isCurrent() && navigation.isConnected;
+  for (const button of buttons) button.addEventListener("click", async () => {
+    if (!active() || navigation.hasAttribute("aria-busy")) return;
+    const positions = [...page.positions];
+    if (button.dataset.pageAction === "next") {
+      const last = page.notifications.at(-1);
+      positions.push({ cursor: page.next_cursor, from: page.from, to: page.to, timezone: page.timezone,
+        scheduled_at: last.scheduled_at, dispatch_id: last.dispatch_id });
+    } else if (button.dataset.pageAction === "back") positions.pop();
+    else positions.length = 0;
+    navigation.setAttribute("aria-busy", "true");
+    for (const element of buttons) element.disabled = true;
+    status.textContent = "예정 알림을 불러오는 중…";
+    try {
+      const next = await client.upcoming(scheduleId, positions.at(-1));
+      if (!active()) return;
+      if (next.next_cursor && positions.some((item) => item.cursor === next.next_cursor)) throw new Error("invalid_cursor");
+      display({ ...next, positions });
+      container.querySelector(".upcoming-overview")?.focus();
+    } catch (error) {
+      if (!active()) return;
+      status.textContent = error.code === "invalid_cursor"
+        ? "조회 시간이 만료됐습니다. 처음부터 다시 조회하세요."
+        : "다음 목록을 확인하지 못했습니다. 현재 목록은 유지됩니다.";
+      navigation.querySelector("[data-page-action=first]").hidden = false;
+    } finally {
+      navigation.removeAttribute("aria-busy");
+      for (const element of buttons) element.disabled = false;
+    }
+  });
+}
+
 function upcomingView(preview, showDetails) {
-  const { notifications, timezone, has_more } = preview;
-  if (!notifications.length) return "<p>앞으로 30일 동안 예정된 알림이 없습니다.</p>";
+  const { notifications, timezone, has_more, next_cursor, positions } = preview;
+  const page = positions.length + 1;
+  const paged = page > 1 || next_cursor;
+  if (!notifications.length && page === 1) return "<p>앞으로 30일 동안 예정된 알림이 없습니다.</p>";
   const blocked = notifications.filter((item) => item.quiet_hours_match).length;
   const formatter = new Intl.DateTimeFormat("ko-KR", {
     timeZone: timezone, month: "long", day: "numeric", weekday: "short",
     hour: "2-digit", minute: "2-digit", hour12: displayPrefs.hourCycle === "12",
   });
-  return `<div class="upcoming-overview">
-    <strong>${has_more ? "가까운 순으로 먼저 " : "예정 알림 "}${notifications.length}건 · 방해 금지 ${blocked}건</strong>
+  return `<div class="upcoming-overview" tabindex="-1">
+    <strong>${paged ? page + "페이지 · " : ""}예정 알림 ${notifications.length}건 · 방해 금지 ${blocked}건</strong>
     <p class="muted">${escapeHtml(timezone)} 기준입니다. 실제 발송은 알림 시점의 채널과 수신 설정에 따라 달라집니다.</p>
-    ${has_more ? "<p>목록에 표시되지 않은 알림이 더 있습니다. 일정 상세에서도 확인할 수 있습니다.</p>" : ""}
+    ${paged ? `<div data-preview-pages>
+      <button type="button" class="btn btn-secondary" data-page-action="first" ${page < 3 ? "hidden" : ""}>처음부터</button>
+      ${page > 1 ? '<button type="button" class="btn btn-secondary" data-page-action="back">이전</button>' : ""}
+      ${next_cursor ? '<button type="button" class="btn btn-secondary" data-page-action="next">다음</button>' : ""}
+      <span role="status">${notifications.length ? "페이지당 최대 100건" : "더 이상 예정된 알림이 없습니다."}</span>
+    </div>` : has_more ? "<p>가까운 순으로 100건을 표시합니다. 해당 일정 상세에서 더 확인할 수 있습니다.</p>" : ""}
     </div><ul class="schedule-list notification-list upcoming-list">${notifications.map((item) =>
       `<li class="schedule-item">
         <div><strong><time datetime="${item.scheduled_at}">${escapeHtml(formatter.format(new Date(item.scheduled_at)))}</time></strong>
@@ -732,6 +785,7 @@ function init() {
       catch (error) { if (sessionVersion !== auth.sessionVersion || application.hidden) return; button.disabled = false; notify(error.status === 409 ? "현재 인증 정보가 오래되어 다른 세션을 종료할 수 없습니다. 로그아웃한 뒤 다시 로그인하세요." : error.message, true); }
     });
     view.querySelector("[data-refresh-notifications]")?.addEventListener("click", loadNotifications);
+    if (route === "settings") bindSettingsPages();
     view.querySelectorAll("[data-history-window]").forEach((button) => button.addEventListener("click", () => {
       state.notificationHistoryWindow = button.dataset.historyWindow;
       void loadNotificationHistory();
@@ -966,12 +1020,14 @@ function init() {
     if (selected.some(({ candidate }) => candidate.saved)) await loadSchedules();
   };
   let detailDialog;
+  const moveOperations = new Map();
   let detailRequest = 0;
   let labelDialog;
   let sessionRequest = 0;
   let channelRequest = 0;
   let historyRequest = 0;
   const clearPrivateState = () => {
+    moveOperations.clear();
     weekPanel?.destroy();
     weekPanel = null;
     requestedDay = null;
@@ -1066,7 +1122,7 @@ function init() {
     dialog.className = "card form-card";
     const detailSessionVersion = auth.sessionVersion;
     const reminderRefresh = refreshReminderAvailability();
-    const dialogIsCurrent = () => detailSessionVersion === auth.sessionVersion && !application.hidden
+    const dialogIsCurrent = () => detailSessionVersion === auth.sessionVersion && !application.hidden && currentRoute() === route
       && detailDialog === dialog && dialog.open && dialog.isConnected;
     const historySection = scheduleNotifications(id.toLowerCase(), notifications, dialogIsCurrent, false);
     let upcomingSection = scheduleNotifications(id.toLowerCase(), notifications, dialogIsCurrent, true);
@@ -1074,9 +1130,49 @@ function init() {
       upcomingSection = scheduleNotifications(id.toLowerCase(), notifications, dialogIsCurrent, true);
       if (currentRoute() === "settings" && state.notificationHistoryWindow === "upcoming") void loadNotificationHistory();
     };
+    let movePanel;
+    let moveRevision;
+    let moving = false;
+    let detailNotice = "";
+    const lockMove = (saving) => {
+      moving = saving;
+      for (const element of dialog.querySelectorAll("[data-add-reminder], [data-remove-reminder], [data-clone-schedule], [data-close-detail]")) {
+        element.inert = saving;
+      }
+    };
+    dialog.addEventListener("cancel", (event) => { if (moving) event.preventDefault(); });
+    const refreshDetail = (latest, moved) => {
+      const previewOpen = Boolean(upcomingSection.querySelector("[role=status]")?.textContent);
+      item = latest;
+      movePanel = null;
+      detailNotice = moved ? "일정을 옮겼습니다." : "최신 일정을 불러왔습니다. 변경 내용을 확인하세요.";
+      resetReminderPreview();
+      draw();
+      dialog.querySelector("h2").focus();
+      if (previewOpen) upcomingSection.querySelector("button").click();
+      weekPanel?.reload();
+      void loadSchedules();
+    };
     const draw = () => {
       dialog.innerHTML = `<h2>${escapeHtml(item.title)}</h2><p>표시 시간대: ${escapeHtml(displayTimezone)}<br>${item.all_day ? `\uC885\uC77C: ${escapeHtml(item.start_date || "")} ~ ${escapeHtml(item.end_date || "")} (\uC885\uB8CC\uC77C \uBBF8\uD3EC\uD568)` : `\uC2DC\uC791: ${escapeHtml(new Date(item.start_at).toLocaleString("ko-KR", { timeZone: displayTimezone }))}<br>\uC885\uB8CC: ${item.end_at ? escapeHtml(new Date(item.end_at).toLocaleString("ko-KR", { timeZone: displayTimezone })) : "없음"}`}<br>장소: ${escapeHtml(item.location || "없음")}<br>상태: ${scheduleStatuses.get(item.status) || "미확인"} · ${item.source === "ai" ? "AI \uD6C4\uBCF4\uC5D0\uC11C \uD655\uC815" : item.source === "ics" ? "iCalendar \uAC00\uC838\uC624\uAE30" : "\uC9C1\uC811 \uC785\uB825"}</p><p>${escapeHtml(item.description || "설명 없음")}</p><h3>리마인더</h3>${item.all_day ? `<p data-all-day-reminder-basis>\uC885\uC77C \uC77C\uC815 \uB9AC\uB9C8\uC778\uB354\uB294 \uD604\uC9C0 \uC2DC\uAC04 \uAE30\uC900 09:00\uC5D0 \uBC1C\uC1A1\uB429\uB2C8\uB2E4.</p>` : ""}<ul>${(item.reminders || []).map((reminder) => `<li>${reminder.minutes_before}분 전 · ${escapeHtml(reminder.channel)} <button type="button" class="btn btn-secondary" data-remove-reminder="${escapeHtml(reminder.id)}">제거</button></li>`).join("") || "<li>없음</li>"}</ul>${isTelegramReminderReady() ? `<form data-add-reminder><label class="field"><span>\uBA87 \uBD84 \uC804</span><input class="input" name="minutes_before" type="number" min="0" max="10080" value="10" required></label><p>Telegram</p><button class="btn btn-secondary" type="submit">\uB9AC\uB9C8\uC778\uB354 \uCD94\uAC00</button></form>` : `<p class="alert info" data-reminder-unavailable>${escapeHtml(reminderAvailabilityMessage())} <a href="#settings">\uC54C\uB9BC \uC124\uC815</a></p>`}<button class="btn btn-secondary" type="button" data-clone-schedule>새 일정으로 복제</button> <button class="btn btn-secondary" type="button" data-close-detail>닫기</button>`;
       dialog.querySelector("h2")?.setAttribute("tabindex", "-1");
+      if (detailNotice) {
+        const notice = document.createElement("p");
+        notice.className = "alert info";
+        notice.setAttribute("role", "status");
+        notice.textContent = detailNotice;
+        dialog.querySelector("h2").after(notice);
+      }
+      if (!movePanel || moveRevision !== item.revision) {
+        moveRevision = item.revision;
+        movePanel = reschedulePanel({
+          item, auth, schedules, operations: moveOperations, isCurrent: dialogIsCurrent,
+          lock: lockMove, refreshDetail, inaccessible: () => removeInaccessibleDetail(id),
+          busy: () => Boolean(dialog.querySelector("[data-add-reminder] button:disabled, [data-remove-reminder]:disabled, [data-clone-schedule]:disabled")),
+        });
+      }
+      if (movePanel) dialog.querySelector("h3").before(movePanel);
+      if (moving) lockMove(true);
       dialog.querySelector("[data-clone-schedule]").before(upcomingSection, historySection);
       dialog.querySelector("[data-clone-schedule]").addEventListener("click", async (event) => {
         const button = event.currentTarget;
@@ -1149,7 +1245,18 @@ function init() {
     };
     draw();
     document.body.append(dialog);
-    dialog.addEventListener("close", () => { dialog.remove(); if (detailDialog === dialog) detailDialog = null; if (!application.hidden && trigger.isConnected) trigger.focus(); });
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (detailDialog === dialog) detailDialog = null;
+      if (application.hidden) return;
+      const target = trigger.isConnected ? trigger : view.querySelector(`[data-detail-id="${CSS.escape(id)}"]`);
+      if (target) target.focus();
+      else {
+        const heading = view.querySelector("h1");
+        heading?.setAttribute("tabindex", "-1");
+        heading?.focus();
+      }
+    });
     dialog.showModal();
     const heading = dialog.querySelector("h2");
     heading?.setAttribute("tabindex", "-1");
@@ -1157,7 +1264,8 @@ function init() {
     void reminderRefresh.then(() => {
       if (detailSessionVersion !== auth.sessionVersion || !dialog.isConnected) return;
       const active = document.activeElement;
-      const button = [historySection, upcomingSection].find((section) => section.contains(active))?.querySelector("button");
+      const button = movePanel?.contains(active) ? active :
+        [historySection, upcomingSection].find((section) => section.contains(active))?.querySelector("button");
       const hadFocus = dialog.contains(active);
       draw();
       if (button) button.focus();
@@ -1359,6 +1467,13 @@ function init() {
     catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { state.account = null; notify(error.message, true); } }
     finally { if (sessionVersion === auth.sessionVersion && !application.hidden && currentRoute() === "settings") render(); }
   };
+  const bindSettingsPages = () => {
+    const page = state.upcoming;
+    if (!page) return;
+    bindPreviewPages(view.querySelector("[data-history-results]"), page, notifications, undefined,
+      () => currentRoute() === "settings" && !application.hidden && state.upcoming === page,
+      (next) => { state.upcoming = next; renderHistory(); });
+  };
   const renderHistory = () => {
     if (currentRoute() !== "settings") return;
     const content = view.querySelector("[data-history-results]");
@@ -1367,6 +1482,7 @@ function init() {
       button.setAttribute("aria-pressed", String(button.dataset.historyWindow === state.notificationHistoryWindow));
     }
     content.innerHTML = historyView(state);
+    bindSettingsPages();
     content.querySelectorAll("[data-detail-id]").forEach((button) => button.addEventListener("click", showDetail));
   };
   const loadNotificationHistory = async () => {
@@ -1382,7 +1498,7 @@ function init() {
     try {
       if (upcoming) {
         const preview = await notifications.upcoming();
-        if (current()) state.upcoming = preview;
+        if (current()) state.upcoming = { ...preview, positions: [] };
       } else {
         const now = new Date();
         const start = new Date(now.getTime() - 30 * 86400000);
@@ -1896,6 +2012,7 @@ function init() {
     }
     state.formRoute = "";
     state.lastHash = location.hash;
+    detailDialog?.close();
     if (currentRoute() !== "settings") labelDialog?.close();
     if (currentRoute() !== "extract") {
       extractController?.abort();

@@ -872,11 +872,27 @@ dialog.session-label-dialog {
 .upcoming-overview p {
   margin: 6px 0 0;
 }
+[data-preview-pages] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+[data-preview-pages] button {
+  min-height: 44px;
+}
+[data-preview-pages] span {
+  flex: 1 1 150px;
+  font-size: 13px;
+  line-height: 1.5;
+}
 .quiet-match {
   font-weight: 700;
   color: var(--t-base);
 }
-[data-history-results] .upcoming-list {
+[data-history-results] .upcoming-list,
+[data-schedule-upcoming] .upcoming-list {
   max-height: min(60vh, 520px);
   overflow-y: auto;
 }
@@ -1042,10 +1058,58 @@ dialog.session-label-dialog {
 .planning-defaults [data-plan-feedback]:empty { display: none; }
 #planning-actions {
   width: 100%;
+  min-width: 0;
   border-radius: 8px;
   padding: 12px;
   background: var(--primary-soft);
 }
+.planning-weekdays {
+  min-width: 0;
+  margin: 12px 0 0;
+  border: 0;
+  padding: 0;
+}
+.planning-weekdays legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.planning-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  max-width: 360px;
+}
+.planning-weekdays button {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-card);
+  color: var(--t-base);
+  padding-inline: 0;
+}
+.planning-days [aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary, white);
+  font-weight: 700;
+}
+.planning-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  gap: 4px;
+}
+.planning-shortcuts button {
+  padding-inline: 12px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.planning-weekdays button:enabled:hover { border-color: var(--primary); }
+.planning-weekdays button:disabled { opacity: .65; }
 .planning-buttons {
   display: flex;
   gap: 8px;
@@ -1208,4 +1272,65 @@ dialog.session-label-dialog {
   .week-totals strong { font-size: 14px; }
   .week-track { height: 60px; }
   .week-body .week-hint { text-align: start; }
+}
+
+/* Move one confirmed occurrence without editing the rest of its fields. */
+.move-schedule {
+  padding: 0 16px;
+  margin: 16px 0;
+  border: 1px solid var(--border);
+  background: var(--primary-soft);
+  border-radius: 10px;
+  color: var(--t-base);
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+.move-schedule summary {
+  color: var(--primary);
+  font-weight: 700;
+  padding: 13px 0;
+  cursor: pointer;
+}
+.move-schedule p { font-size: 13px; margin: 0 0 12px; }
+.move-schedule p:empty { margin: 0; }
+.move-schedule form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.move-schedule :is(input, .field) { min-width: 0; }
+.move-schedule :is(button, input) { min-height: 44px; }
+.move-schedule [data-move-options] {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.move-schedule [data-move-options]:not(:empty) { margin-bottom: 14px; }
+.move-schedule [data-move-review] {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  margin-bottom: 14px;
+}
+.move-schedule [data-move-refresh] { margin-bottom: 14px; }
+.move-schedule dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  margin: 0 0 12px;
+}
+.move-schedule dd { margin: 0; }
+.move-schedule dd:last-child { font-weight: 700; color: var(--primary); }
+.move-schedule .btn-secondary:hover { border-color: var(--primary); }
+@media (max-width: 740px) {
+  .move-schedule { padding-inline: 10px; }
+  .move-schedule form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .move-schedule form > :is(:first-child, button) { grid-column: 1 / -1; }
+  .move-schedule button { width: 100%; }
+  .move-schedule dl { grid-template-columns: 1fr; gap: 4px; font-size: 13px; }
+  .move-schedule dd + dt, .move-schedule button + button { margin-top: 6px; }
 }
