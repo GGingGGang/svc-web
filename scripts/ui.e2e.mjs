@@ -1,9 +1,11 @@
 import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 
 const apiOrigin = "https://api.example.test";
 const tokens = { access_token: "test-access", refresh_token: "test-refresh", expires_in: 3600 };
 
 // No account or schedule is written to a real service by these browser checks.
+
 async function mockApi(page) {
   await page.clock.install({ time: new Date("2030-06-01T00:00:00Z") });
   const state = { loginStatus: 200, registerStatus: 201, registerMessage: "Invalid email", refreshStatus: 200, listStatus: 200, notificationHistoryStatus: 200, notifyCapabilitiesStatus: 200, notifyChannelsStatus: 200, icsPreviewStatus: 201, icsConfirmStatus: 201, requestId: null, serviceStatus: { schedules: "available", followup: "available" }, saveStatus: 201, saveResponseLost: false, createResults: new Map(), failTitle: null, extractStatus: 200, extractErrorCode: "extraction_failed", extractCandidates: [], extractGate: null, extractTruncated: false, updateStatus: 200, deleteStatus: 204, deleteGate: null, detailGate: null, detailStatus: 200, reminderStatus: 201, reminderGate: null, accountPatchGate: null, passwordChangeGate: null, sessionDeleteGate: null, reminders: [], notifyChannels: [], sessions: [{ family_id: "session-a", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-02T00:00:00Z" }], account: { id: "test-user", email: "browser@example.test", display_name: "Test User", timezone: "Asia/Seoul" }, schedules: [], calls: [] };
@@ -77,17 +79,17 @@ async function mockApi(page) {
       if (method === "GET") {
         if (state.listStatus === 0) return route.abort("failed");
         const params = url.searchParams;
-        if (params.has("limit")) {
+        if (params.has("from") && params.has("to")) {
           const from = Date.parse(params.get("from"));
           const to = Date.parse(params.get("to"));
           const filtered = state.schedules.filter((item) => Date.parse(item.start_at) >= from && Date.parse(item.start_at) < to && (!params.has("status") || item.status === params.get("status")) && (!params.has("q") || `${item.title} ${item.location || ""}`.toLocaleLowerCase().includes(params.get("q").toLocaleLowerCase())));
           const offset = Number(params.get("cursor") || 0);
-          const limit = Number(params.get("limit"));
+          const limit = Number(params.get("limit") || 20);
           const schedules = filtered.slice(offset, offset + limit);
           const next_cursor = offset + schedules.length < filtered.length ? String(offset + schedules.length) : null;
           return route.fulfill({ status: state.listStatus, headers: state.requestId ? { "X-Request-ID": state.requestId, "Access-Control-Expose-Headers": "X-Request-ID" } : {}, json: { schedules, next_cursor } });
         }
-        return route.fulfill({ status: state.listStatus, headers: state.requestId ? { "X-Request-ID": state.requestId, "Access-Control-Expose-Headers": "X-Request-ID" } : {}, json: { schedules: state.schedules } });
+        return route.fulfill({ status: 400, json: { error: "from and to are required" } });
       }
       if (method === "POST") {
         if (state.saveStatus !== 201 || body.title === state.failTitle) return route.fulfill({ status: state.saveStatus !== 201 ? state.saveStatus : 503, json: { error: "unavailable" } });
@@ -201,6 +203,97 @@ test("auth panels, failures, logout and re-login remain usable", async ({ page }
   await expect(page.locator("[data-authenticated]")).toBeVisible();
   await expect(page.locator("[data-schedule-form] [name=title]")).toHaveValue("");
   expect(errors).toEqual([]);
+});
+
+test("a cached login shell hands the mail token to the current release exactly once", async ({ page }) => {
+  const refresh = await readFile(new URL("../public/mail-link-refresh.js", import.meta.url), "utf8");
+  await page.route("**/runtime-config.js", route => route.fulfill({
+    contentType: "text/javascript",
+    body: 'window.appConfig={version:"dev",authBasePath:"/test-auth"};\n' + refresh,
+  }));
+  await page.route("**/account/action", route => route.fulfill({
+    contentType: "text/html",
+    body: '<!doctype html><script src="/runtime-config.js"></script><h1>Old login page</h1>',
+  }));
+  const calls = [];
+  await page.route("**/test-auth/email/verification/confirm", route => {
+    calls.push(route.request().postDataJSON());
+    return route.fulfill({ json: { verified: true } });
+  });
+  await page.goto("/account/action#token=cached%2Btoken&action=verify", { waitUntil: "commit" });
+  await expect(page.getByRole("heading", { name: "이메일 인증 완료" })).toBeVisible();
+  expect(calls).toEqual([{ token: "cached+token" }]);
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test("an incomplete mail link shows recovery instead of a login form", async ({ page }) => {
+  await mockApi(page);
+  await page.goto("/account/action/#token=truncated");
+  await expect(page.locator("[data-login-form]")).toBeHidden();
+  await expect(page.locator("[data-auth-message]")).toContainText("인증 정보가 없는 링크");
+  await expect(page.locator("[data-resend-verification]")).toBeVisible();
+});
+
+for (const action of ["verify", "email-change"]) {
+  test(`mailed ${action} link confirms once and removes the token`, async ({ page }) => {
+    await mockApi(page);
+    const bodies = [];
+    await page.route("**/v1/auth/email/verification/confirm", route => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({ json: { verified: true } });
+    });
+    await page.goto(`/account/action#token=a%2Bb%2Fc&action=${action}`);
+    await expect(page.locator("[data-auth-message]")).toContainText("이메일 인증을 완료했습니다");
+    await expect(page).toHaveURL(/\/$/);
+    await page.reload();
+    expect(bodies).toEqual([{ token: "a+b/c" }]);
+  });
+}
+
+test("login exposes verification resend without an old email link or password", async ({ page }) => {
+  await mockApi(page);
+  const bodies = [];
+  await page.route("**/v1/auth/email/verification/request", route => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({ status: 202, json: {} });
+  });
+  await page.goto("/");
+  await page.getByRole("link", { name: "인증 메일 다시 받기" }).click();
+  await expect(page).toHaveURL(/\/account\/resend-verification$/);
+  await page.reload();
+  await expect(page.locator("[data-login-form]")).toBeHidden();
+  await page.getByLabel("가입 이메일").fill("user@example.test");
+  await page.getByRole("button", { name: "인증 메일 다시 받기" }).click();
+  await expect(page.locator("[data-auth-message]")).toContainText("새 인증 메일");
+  expect(bodies).toEqual([{ email: "user@example.test" }]);
+});
+
+test("expired signup link allows requesting a fresh link", async ({ page }) => {
+  await mockApi(page);
+  await page.route("**/v1/auth/email/verification/confirm", route => route.fulfill({ status: 400, json: {} }));
+  await page.route("**/v1/auth/email/verification/request", route => route.fulfill({ status: 202, json: {} }));
+  await page.goto("/account/action#token=expired&action=verify");
+  await expect(page.locator("[data-auth-message]")).toContainText("만료되었거나 이미 사용");
+  const form = page.locator("[data-resend-verification]");
+  await form.locator("input").fill("user@example.test");
+  await form.locator("button").click();
+  await expect(page.locator("[data-auth-message]")).toContainText("새 인증 메일");
+});
+
+test("mailed reset link opens the reset form and submits the token", async ({ page }) => {
+  await mockApi(page);
+  let body;
+  await page.route("**/v1/auth/password/reset", route => {
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: {} });
+  });
+  await page.goto("/account/action#token=reset-token&action=reset");
+  const form = page.locator("[data-reset-password]");
+  await expect(page.locator("[data-login-form]")).toBeHidden();
+  await form.locator("input").fill("New-password-123!");
+  await form.locator("button").click();
+  await expect(page.locator("[data-auth-message]")).toContainText("비밀번호를 변경했습니다");
+  expect(body).toEqual({ token: "reset-token", new_password: "New-password-123!" });
 });
 
 test("registration requires email verification and does not create a login session", async ({ page }) => {
@@ -1197,7 +1290,7 @@ test("schedule period uses an inclusive local end date and keeps dashboard data"
   await form.locator("[name=from]").fill("2030-01-01");
   await form.locator("[name=to]").fill("2030-01-02");
   await form.locator("button[type=submit]").click();
-  await expect.poll(() => state.calls.findLast((call) => call.method === "GET" && call.path.endsWith("/schedules"))?.query).toContain("from=");
+  await expect.poll(() => state.calls.findLast((call) => call.method === "GET" && call.path.endsWith("/schedules"))?.query).toContain("limit=20");
   const query = new URLSearchParams(state.calls.findLast((call) => call.method === "GET" && call.path.endsWith("/schedules")).query);
   expect(new Date(query.get("to")).getTime() - new Date(query.get("from")).getTime()).toBe(2 * 86400000);
   await expect(page.locator("[data-view]")).toContainText("기간 일정");

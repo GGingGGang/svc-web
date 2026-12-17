@@ -6,7 +6,7 @@ import {
   getServiceHealth,
   readConfig,
   statusText,
-} from "./app.js";
+} from "./app.js?v=dev";
 
 const icon = (path) =>
   `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`;
@@ -288,6 +288,10 @@ function settingsView(state) {
 }
 
 function init() {
+  const mailLink = /^\/account\/action\/?$/.test(location.pathname);
+  const actionParams = new URLSearchParams(location.hash.slice(1));
+  const legacyAction = actionParams.has("reset") ? "reset" : actionParams.has("verify") ? "verify" : "";
+  if (mailLink || legacyAction) history.replaceState(null, "", "/");
   const config = readConfig();
   const auth = new AuthClient({ config });
   const schedules = new ScheduleClient({ config, authClient: auth });
@@ -418,8 +422,12 @@ function init() {
     menuButton.setAttribute("aria-expanded", String(open));
     if (open) sidebar.querySelector("[data-route]").focus();
   };
+  const resendForm = document.querySelector("[data-resend-verification]");
   const setMode = (mode) => {
     const register = mode === "register";
+    resendForm.hidden = true;
+    document.querySelector("[data-reset-password]").hidden = true;
+    document.querySelector("[data-reset-request]").hidden = true;
     document.querySelector("[data-login-form]").hidden = register;
     document.querySelector("[data-register-form]").hidden = !register;
     document.querySelectorAll("[data-auth-mode]").forEach((button) => {
@@ -431,10 +439,10 @@ function init() {
       ? "계정을 만들어요"
       : "다시 만나서 반가워요";
     document.querySelector("[data-auth-subtitle]").textContent = register
-      ? "가입 후 이메일 인증이 필요합니다."
+      ? "가입 후 이메일 인증이 필요할 수 있어요."
       : "계속하려면 로그인하세요.";
     feedback(
-      register ? "가입 후 인증 메일을 확인하세요." : "API Gateway에 연결합니다.",
+      register ? "인증 메일을 받을 주소를 입력하세요." : "API Gateway에 연결합니다.",
     );
   };
   const render = () => {
@@ -1431,6 +1439,7 @@ function init() {
         return;
       }
       if (registration?.verification_required) {
+        registerForm.reset();
         setBusy(registerForm, false);
         setMode("login");
         feedback("인증 메일을 보냈습니다. 메일의 안내를 마친 뒤 로그인하세요.");
@@ -1543,24 +1552,82 @@ function init() {
     try { await auth.requestPasswordReset(form.elements.email.value.trim()); setBusy(form, false); feedback("요청을 접수했습니다. 해당 주소가 등록되어 있으면 안내 메일을 받습니다."); }
     catch (error) { setBusy(form, false); feedback(error.message, "error"); }
   });
-  const actionParams = new URLSearchParams(location.hash.slice(1));
-  const resetToken = actionParams.get("reset");
-  const verificationToken = actionParams.get("verify");
-  if (resetToken) {
+  const showResendForm = () => {
+    setMode("login");
     document.querySelector("[data-login-form]").hidden = true;
-    document.querySelector("[data-reset-password]").hidden = false;
-    document.querySelector("[data-reset-password]").addEventListener("submit", async (event) => {
-      event.preventDefault(); const form = event.currentTarget; const password = form.elements.new_password.value;
-      if ([...password].length < 12 || [...password].length > 128) return feedback("비밀번호는 12~128자여야 합니다.", "error");
-      setBusy(form, true, "변경 중…");
-      try { await auth.resetPassword(resetToken, password); setBusy(form, false); resetFormFields(form); form.hidden = true; document.querySelector("[data-login-form]").hidden = false; history.replaceState(null, "", location.pathname + location.search); feedback("비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요."); }
-      catch (error) { setBusy(form, false); feedback(error.status === 400 ? "재설정 링크가 만료되었거나 이미 사용되었습니다. 새 요청을 보내세요." : error.message, "error"); }
-    });
-  } else if (verificationToken) {
-    history.replaceState(null, "", location.pathname + location.search);
-    auth.confirmEmailVerification(verificationToken).then(() => feedback("이메일 인증을 완료했습니다. 로그인하세요."), (error) => feedback(error.status === 400 ? "인증 링크가 만료되었거나 이미 사용되었습니다." : error.message, "error"));
-  }
-  if (auth.hasSession()) openApp(true);
+    document.querySelector("[data-auth-title]").textContent = "인증 메일 다시 받기";
+    document.querySelector("[data-auth-subtitle]").textContent = "가입할 때 사용한 이메일 주소를 입력하세요.";
+    resendForm.hidden = false;
+    resendForm.elements.email.focus();
+  };
+  resendForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (resendForm.querySelector("button[type=submit]").disabled) return;
+    setBusy(resendForm, true, "요청 중…");
+    try {
+      await auth.requestEmailVerification(resendForm.elements.email.value.trim());
+      resendForm.reset();
+      setMode("login");
+      history.replaceState(null, "", "/");
+      feedback("가입한 주소로 도착하는 새 인증 메일을 확인하세요.");
+    } catch (error) { feedback(error.message, "error"); }
+    finally { setBusy(resendForm, false); }
+  });
+  if (/^\/account\/resend-verification\/?$/.test(location.pathname)) {
+    showResendForm();
+    feedback("새 인증 메일을 요청하면 이전 링크는 만료됩니다.");
+  } else if (mailLink || legacyAction) {
+    setMode("login");
+    const action = mailLink ? actionParams.get("action") : legacyAction;
+    const token = actionParams.get(mailLink ? "token" : legacyAction);
+    if (token && (action === "verify" || action === "email-change")) {
+      const heading = document.querySelector("[data-auth-title]");
+      const subtitle = document.querySelector("[data-auth-subtitle]");
+      const loginForm = document.querySelector("[data-login-form]");
+      heading.textContent = "이메일 인증 중";
+      subtitle.textContent = "인증 결과를 확인하고 있습니다.";
+      loginForm.hidden = true;
+      feedback("이메일을 인증하고 있어요.");
+      auth.confirmEmailVerification(token).then(
+        () => {
+          heading.textContent = "이메일 인증 완료";
+          subtitle.textContent = "이제 가입한 계정으로 로그인할 수 있어요.";
+          loginForm.hidden = false;
+          feedback("이메일 인증을 완료했습니다. 로그인하세요.");
+        },
+        (error) => {
+          if (error.status === 400 && action === "verify") showResendForm();
+          else {
+            heading.textContent = "이메일 인증을 완료하지 못했어요";
+            subtitle.textContent = "메일의 링크를 다시 열어주세요.";
+          }
+          feedback(error.status === 400 ? "인증 링크가 만료되었거나 이미 사용되었습니다." : error.message, "error");
+        },
+      );
+    } else if (token && action === "reset") {
+      const form = document.querySelector("[data-reset-password]");
+      document.querySelector("[data-login-form]").hidden = true;
+      form.hidden = false;
+      feedback("새 비밀번호를 입력하세요.");
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        setBusy(form, true, "변경 중…");
+        try {
+          await auth.resetPassword(token, form.elements.new_password.value);
+          auth.clear();
+          form.reset();
+          form.hidden = true;
+          setMode("login");
+          feedback("비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요.");
+        } catch (error) {
+          feedback(error.status === 400 ? "재설정 링크가 만료되었거나 이미 사용되었습니다." : error.message, "error");
+        } finally { setBusy(form, false); }
+      });
+    } else {
+      showResendForm();
+      feedback("인증 정보가 없는 링크입니다. 메일의 전체 링크를 다시 열거나 가입 인증 메일을 새로 요청하세요.", "error");
+    }
+  } else if (auth.hasSession()) openApp(true);
   else setMode("login");
 }
 

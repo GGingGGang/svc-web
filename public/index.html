@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko" data-theme="light">
+<html lang="ko" data-theme="light" data-web-version="dev">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/adminator.css" />
     <script src="/runtime-config.js"></script>
-    <script type="module" src="/ui.js"></script>
+    <script type="module" src="/ui.js?v=dev"></script>
   </head>
   <body>
     <main class="auth-shell" data-auth-anonymous>
@@ -78,6 +78,11 @@
                 autocomplete="current-password"
                 required /></label
             ><button type="submit" class="btn btn-primary">로그인</button>
+            <a class="btn btn-secondary" href="/account/resend-verification">인증 메일 다시 받기</a>
+          </form>
+          <form class="auth-form" data-resend-verification hidden>
+            <label class="field">가입 이메일<input class="input" name="email" type="email" autocomplete="email" required /></label>
+            <button type="submit" class="btn btn-secondary">인증 메일 다시 받기</button>
           </form>
           <button class="btn btn-secondary" type="button" data-toggle-reset>비밀번호를 잊으셨나요?</button>
           <form class="auth-form" data-reset-request hidden>
