@@ -513,12 +513,38 @@ export class NotifyClient {
     if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
     return this.request(`/notifications?${query}`);
   }
+  async recent(scheduleId, position) {
+    const version = this.authClient?.sessionVersion;
+    const query = new URLSearchParams({ view: "recent", days: "30", limit: "100" });
+    if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
+    if (position) query.set("cursor", position.cursor);
+    let result;
+    try {
+      result = await this.request(`/notifications?${query}`);
+    } catch (error) {
+      // During a rolling update only the previous notify version rejects this
+      // view as an invalid upcoming query. Never downgrade an incomplete page.
+      if (position || version !== this.authClient?.sessionVersion
+          || error.status !== 400 || error.code !== "invalid_upcoming_query") throw error;
+      const now = new Date();
+      result = await this.history(new Date(now.getTime() - 30 * 86400000).toISOString(), now.toISOString(), scheduleId);
+      if (!result || version !== this.authClient?.sessionVersion || result.view !== undefined
+          || result.schedule_id !== scheduleId || !Array.isArray(result.notifications)
+          || result.notifications.length > 100 || result.notifications.some(row => !row || typeof row !== "object"
+            || (scheduleId !== undefined && (row.schedule_id !== scheduleId || row.is_test)))) {
+        throw new Error("알림 기록의 조회 범위를 확인할 수 없습니다.", { cause: "invalid_history" });
+      }
+      return { schedule_id: scheduleId, notifications: result.notifications };
+    }
+    if (version !== this.authClient?.sessionVersion) throw new Error("로그인 상태가 변경됐습니다.");
+    return validateNotificationPage(result, "recent", scheduleId, position);
+  }
   async upcoming(scheduleId, position) {
     const query = new URLSearchParams({ view: "upcoming", days: "30", limit: "100" });
     if (scheduleId !== undefined) query.set("schedule_id", scheduleId);
     if (position) query.set("cursor", position.cursor);
     const result = await this.request(`/notifications?${query}`);
-    return validateUpcoming(result, scheduleId, position);
+    return validateNotificationPage(result, "upcoming", scheduleId, position);
   }
 }
 
@@ -550,14 +576,19 @@ function validateQuietImpact(result, requested) {
 
 // Old notify versions may return a successful history response for an unfamiliar view.
 // Only display a preview when the response confirms the requested window and scope.
-function validateUpcoming(result, scheduleId, position) {
+function validateNotificationPage(result, view, scheduleId, position) {
+  const recent = view === "recent";
   const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-  const invalid = () => { throw new Error("예정 알림의 조회 범위와 내용을 확인할 수 없습니다."); };
+  const invalid = () => {
+    throw new Error(recent ? "알림 기록의 조회 범위와 내용을 확인할 수 없습니다." : "예정 알림의 조회 범위와 내용을 확인할 수 없습니다.",
+      { cause: recent ? "invalid_history" : "invalid_upcoming" });
+  };
   const instant = (value) => {
     if (typeof value !== "string" || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) invalid();
     return Date.parse(value);
   };
-  if (result?.view !== "upcoming" || result.schedule_id !== scheduleId || typeof result.has_more !== "boolean"
+  if (result?.view !== view || result.schedule_id !== scheduleId || typeof result.has_more !== "boolean"
+      || (recent && (result.has_more ? result.next_cursor == null : result.next_cursor !== null))
       || !Array.isArray(result.notifications) || result.notifications.length > 100
       || (result.has_more && result.notifications.length !== 100)
       || (result.has_more && result.next_cursor === null)
@@ -573,11 +604,28 @@ function validateUpcoming(result, scheduleId, position) {
   const seen = new Set(position ? [position.dispatch_id] : []);
   let last = position;
   for (const row of result.notifications) {
-    if (!row || typeof row.schedule_id !== "string" || typeof row.dispatch_id !== "string"
-        || !uuid.test(row.schedule_id) || !uuid.test(row.dispatch_id) || row.id !== row.dispatch_id
-        || (scheduleId !== undefined && row.schedule_id !== scheduleId) || seen.has(row.dispatch_id)
-        || row.status !== "pending" || row.is_test !== false || typeof row.quiet_hours_match !== "boolean"
+    if (!row || typeof row.dispatch_id !== "string" || !uuid.test(row.dispatch_id) || seen.has(row.dispatch_id)
+        || typeof row.id !== "string" || !uuid.test(row.id)
+        || (row.schedule_id !== undefined && (typeof row.schedule_id !== "string" || !uuid.test(row.schedule_id)))
+        || (scheduleId !== undefined && row.schedule_id !== scheduleId)
         || !["telegram", "push", "email"].includes(row.channel)) invalid();
+    if (recent) {
+      if (typeof row.is_test !== "boolean" || (row.is_test && row.schedule_id !== undefined)
+          || !["pending", "processing", "sent", "failed", "unknown", "skipped", "cancelled"].includes(row.status)
+          || !Number.isSafeInteger(row.attempt_count) || row.attempt_count < 0
+          || (row.reason_code !== null && (typeof row.reason_code !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(row.reason_code)))) invalid();
+      if (row.created_at !== null) instant(row.created_at);
+      if (row.scheduled_at !== null) instant(row.scheduled_at);
+      const timestamp = row.scheduled_at ?? row.created_at;
+      const at = instant(timestamp);
+      if (at < start || at >= end || (last && (timestamp > last.scheduled_at
+          || (timestamp === last.scheduled_at && row.dispatch_id >= last.dispatch_id)))) invalid();
+      last = { scheduled_at: timestamp, dispatch_id: row.dispatch_id };
+      seen.add(row.dispatch_id);
+      continue;
+    }
+    if (row.schedule_id === undefined || row.id !== row.dispatch_id || row.status !== "pending"
+        || row.is_test !== false || typeof row.quiet_hours_match !== "boolean") invalid();
     if (row.delivery_hint !== undefined && (
       !["channel_unavailable", "not_connected", "no_consent", "quiet_hours", "eligible"].includes(row.delivery_hint)
       || (row.channel !== "telegram" && row.delivery_hint !== "channel_unavailable")

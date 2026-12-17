@@ -201,8 +201,14 @@ export function importPanel({ schedules, auth, active, failure, refresh }) {
         const data = await schedules.confirmImport(preview.id, ids, preview.keys.get(fingerprint));
         if (!current(version)) return;
         const saved = data?.schedules;
-        if (!Array.isArray(saved) || saved.length !== ids.length || saved.some(item => !uuid(item?.id)) ||
-            new Set(saved.map(item => item.id.toLowerCase())).size !== ids.length) throw new Error("Invalid import");
+        if (!Array.isArray(saved) || saved.length !== ids.length) throw new Error("Invalid import");
+        // Older core builds returned Go field names for this response only.
+        const savedIds = saved.map(item => {
+          const id = item?.id === undefined ? item?.ID : item.id;
+          if (!uuid(id) || (item.ID !== undefined && item.ID !== id)) throw new Error("Invalid import ID");
+          return id.toLowerCase();
+        });
+        if (new Set(savedIds).size !== ids.length) throw new Error("Duplicate import ID");
       } catch (error) {
         if (!current(version)) return;
         saving = false;

@@ -929,6 +929,7 @@ dialog.session-label-dialog {
   color: var(--primary);
   background: var(--primary-soft);
 }
+.recent-overview,
 .upcoming-overview {
   margin: 12px 0 0;
   padding: 14px;
@@ -936,6 +937,7 @@ dialog.session-label-dialog {
   background: var(--primary-soft);
   overflow-wrap: anywhere;
 }
+.recent-overview p,
 .upcoming-overview p {
   margin: 6px 0 0;
 }
@@ -958,6 +960,21 @@ dialog.session-label-dialog {
   font-weight: 700;
   color: var(--t-base);
 }
+.test-label {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  font-size: 12px;
+  vertical-align: middle;
+}
+.recent-list .schedule-item p {
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+[data-history-results] .recent-list,
+[data-schedule-history] .recent-list,
 [data-history-results] .upcoming-list,
 [data-schedule-upcoming] .upcoming-list {
   max-height: min(60vh, 520px);

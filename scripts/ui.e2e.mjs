@@ -85,6 +85,14 @@ async function mockApi(page) {
           json: { error: state.upcomingStatus === 400 ? "invalid_cursor" : "upcoming_incomplete" } });
         return route.fulfill({ status: 200, json: state.upcomingPayload ?? reminderPreview([]) });
       }
+      if (url.searchParams.get("view") === "recent") {
+        if (state.legacyHistory) return route.fulfill({ status: 400, json: { error: "invalid_upcoming_query" } });
+        const payload = state.recentPayload ?? recentPage(0, 0, null);
+        if (state.recentGate) await state.recentGate;
+        const status = state.notificationHistoryStatus;
+        return route.fulfill({ status, json: status === 200 ? payload :
+          { error: status === 400 ? "invalid_cursor" : "history_incomplete" } });
+      }
       if (state.historyGate) await state.historyGate;
       return route.fulfill({ status: state.notificationHistoryStatus, json: state.notificationHistoryStatus === 200 ? state.historyPayload ?? { notifications: [] } : { error: "history_incomplete" } });
     }
@@ -839,11 +847,17 @@ test("iCalendar import rejects incomplete responses and retries uncertain writes
   await expect(page.getByRole("alert")).toContainText("저장 결과를 확인할 수 없습니다");
   await expect(input).toBeDisabled();
   await expect(page.locator("[data-ics-item]").first()).toBeDisabled();
-  state.icsResult = null;
+  const other = "024fdd04-a41f-4c12-b1c6-8a63eb06286b";
+  state.icsResult = { schedules: [{ id: importFixture().events[0].item_id, ID: other }] };
+  await page.getByRole("button", { name: "같은 선택으로 다시 시도" }).click();
+  await expect(page.getByRole("alert")).toContainText("저장 결과를 확인할 수 없습니다");
+  // A rolling release can return the legacy Go field names on a replay.
+  state.icsResult = { schedules: [{ ID: other }] };
   await page.getByRole("button", { name: "같은 선택으로 다시 시도" }).click();
   await expect(page.locator("[data-view]")).toContainText("가져오기를 완료");
   const requests = state.calls.filter(call => call.path.endsWith("/import/confirm"));
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
+  expect(requests[2].headers["idempotency-key"]).toBe(requests[0].headers["idempotency-key"]);
   expect(requests[1].headers["idempotency-key"]).toBe(requests[0].headers["idempotency-key"]);
   await expect(input).toBeEnabled();
 });
@@ -1172,6 +1186,119 @@ function previewPage(first, count, cursor, scope = {}) {
   }), { has_more: Boolean(cursor), next_cursor: cursor, ...scope });
 }
 
+function recentPage(first, count, cursor, scope = {}) {
+  return {
+    view: "recent", from: "2030-05-02T00:00:00.000Z", to: "2030-06-01T00:00:00.000Z",
+    timezone: "Asia/Seoul", has_more: Boolean(cursor), next_cursor: cursor, ...scope,
+    notifications: Array.from({ length: count }, (_, i) => {
+      const id = "12345678-1234-4567-890a-" + String(first - i).padStart(12, "0");
+      return { id, dispatch_id: id, schedule_id: previewSchedule, is_test: false, attempt_count: 2,
+        scheduled_at: "2030-05-31T15:00:00.000Z", created_at: "2030-05-30T13:00:00.000Z",
+        status: "skipped", reason_code: "do_not_disturb", channel: "telegram" };
+    }),
+  };
+}
+
+test("recent history pages keep the original scope and let users retry or restart", async ({ page }, testInfo) => {
+  const state = await mockApi(page);
+  const first = "d".repeat(86), second = "e".repeat(86);
+  state.recentPayload = recentPage(201, 100, first);
+  const latest = () => Object.fromEntries(new URLSearchParams(
+    state.calls.filter(call => call.path === "/v1/notify/notifications").at(-1).query));
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const content = page.locator("[data-history-results]");
+  const next = content.locator("[data-page-action=next]");
+  await expect(content).toContainText("1페이지 · 알림 기록 100건");
+  await expect(content).toContainText("시도 2회 · 방해 금지 시간");
+  await expect(content.locator(".recent-list li")).toHaveCount(100);
+  await expect(content.locator("time").first()).toContainText("6월 1일");
+  expect(latest()).toEqual({ view: "recent", days: "30", limit: "100" });
+  expect(await content.innerHTML()).not.toContain(first);
+  await noPageOverflow(page);
+  await content.screenshot({ path: testInfo.outputPath("recent.png"), animations: "disabled" });
+  state.recentPayload = recentPage(102, 1, null);
+  await next.click();
+  await expect(content).toContainText("현재 목록은 유지됩니다");
+  await expect(content.locator("li")).toHaveCount(100);
+  expect(latest().cursor).toBe(first);
+  state.recentPayload = recentPage(101, 100, second);
+  await next.click();
+  await expect(content).toContainText("2페이지 · 알림 기록 100건");
+  await expect(content.locator(".recent-overview")).toBeFocused();
+  state.recentPayload = recentPage(1, 1, null);
+  const testRow = state.recentPayload.notifications[0];
+  Object.assign(testRow, { is_test: true, scheduled_at: null, status: "sent", reason_code: null });
+  delete testRow.schedule_id;
+  await next.click();
+  await expect(content).toContainText("3페이지 · 알림 기록 1건");
+  await expect(content).toContainText("테스트 Telegram · 발송 접수");
+  await expect(content.locator("[data-detail-id]")).toHaveCount(0);
+  expect(latest().cursor).toBe(second);
+  state.recentPayload = recentPage(101, 100, second);
+  await content.locator("[data-page-action=back]").click();
+  await expect(content).toContainText("2페이지 · 알림 기록 100건");
+  expect(latest().cursor).toBe(first);
+  state.notificationHistoryStatus = 400;
+  await next.click();
+  await expect(content).toContainText("조회 시간이 만료됐습니다");
+  state.notificationHistoryStatus = 200;
+  state.recentPayload = recentPage(0, 0, null);
+  await content.locator("[data-page-action=first]").click();
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  expect(latest().cursor).toBeUndefined();
+});
+
+test("recent history detail pages enforce the schedule and discard delayed responses after logout", async ({ page }) => {
+  const state = await mockApi(page);
+  const cursor = "f".repeat(86);
+  const scope = { schedule_id: previewSchedule };
+  state.schedules = [{ id: previewSchedule, title: "알림 기록 확인", status: "confirmed", start_at: "2030-05-31T15:30:00Z" }];
+  state.recentPayload = recentPage(101, 100, cursor);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const content = page.locator("[data-history-results]");
+  await content.locator("[data-detail-id]").first().click();
+  const history = page.locator("[data-schedule-history]");
+  state.recentPayload = recentPage(101, 100, cursor, scope);
+  await history.getByRole("button", { name: "알림 기록 조회" }).click();
+  await expect(history).toContainText("1페이지 · 알림 기록 100건");
+  await expect(history.locator("[data-detail-id]")).toHaveCount(0);
+  const next = history.locator("[data-page-action=next]");
+  state.recentPayload = recentPage(1, 1, null);
+  await next.click();
+  await expect(history).toContainText("현재 목록은 유지됩니다");
+  state.recentPayload = recentPage(1, 1, null, scope);
+  await next.click();
+  await expect(history).toContainText("2페이지 · 알림 기록 1건");
+  const last = state.calls.filter(call => call.path === "/v1/notify/notifications").at(-1);
+  expect(Object.fromEntries(new URLSearchParams(last.query))).toEqual({ ...scope, view: "recent", days: "30", limit: "100", cursor });
+  await noPageOverflow(page);
+  await page.keyboard.press("Escape");
+  let release;
+  state.recentGate = new Promise(resolve => { release = resolve; });
+  state.recentPayload = recentPage(1, 1, null);
+  const delayed = page.waitForRequest(req => req.url().includes("cursor=" + cursor));
+  await content.locator("[data-page-action=next]").click();
+  await delayed;
+  const logout = page.locator("[data-logout]");
+  if (!(await logout.isVisible())) await page.locator("button[data-menu-toggle]").first().click();
+  await logout.click();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  state.recentGate = null;
+  state.recentPayload = recentPage(0, 0, null);
+  await login(page, "different@example.test");
+  await navigate(page, "settings");
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  const response = page.waitForResponse(res => res.url().includes("cursor=" + cursor));
+  release();
+  await response;
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  await expect(content.locator(".recent-list")).toHaveCount(0);
+});
+
 test("upcoming pages navigate equal times, reject stale boundaries and recover from an expired cursor", async ({ page }) => {
   const state = await mockApi(page);
   const first = "a".repeat(86);
@@ -1292,6 +1419,7 @@ test("upcoming failure, old responses and a delayed preview cannot replace recen
   state.upcomingGate = new Promise((resolve) => { release = resolve; });
   await upcoming.click();
   await expect(content.locator('[role="alert"]')).toHaveCount(0);
+  state.legacyHistory = true;
   state.historyPayload = { notifications: [{ channel: "telegram", status: "sent", scheduled_at: "2030-05-31T09:00:00Z" }] };
   await page.locator('[data-history-window="recent"]').click();
   await expect(content).toContainText("발송 접수");
@@ -2164,6 +2292,7 @@ test("session expiry only shows valid current refresh timestamps", async ({ page
 
 test("scoped history is on demand, rejects older and mixed results, retries and discards stale dialogs", async ({ page }) => {
   const state = await mockApi(page);
+  state.legacyHistory = true;
   const id = "12345678-1234-4567-890a-123456789abc";
   const other = "12345678-1234-4567-890a-123456789abd";
   state.schedules = [id, other].map((id) => ({ id, title: "일정", status: "confirmed", start_at: "2030-06-02T05:00:00Z" }));
@@ -2178,7 +2307,10 @@ test("scoped history is on demand, rejects older and mixed results, retries and 
   expect(requests()).toHaveLength(0);
   await button.press("Enter");
   await expect(history).toContainText("확인할 수 없습니다");
-  const params = new URLSearchParams(requests()[0].query);
+  expect(Object.fromEntries(new URLSearchParams(requests()[0].query))).toEqual({
+    schedule_id: id, view: "recent", days: "30", limit: "100",
+  });
+  const params = new URLSearchParams(requests()[1].query);
   expect(params.get("schedule_id")).toBe(id);
   expect(Date.parse(params.get("to")) - Date.parse(params.get("from"))).toBe(30 * 86400000);
   const row = { schedule_id: id, channel: "<svg>", status: "sent", attempt_count: 2, scheduled_at: "2030-05-31T11:00:00Z" };

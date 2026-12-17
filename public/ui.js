@@ -319,10 +319,8 @@ function scheduleNotifications(id, notifications, isCurrent, upcoming) {
     if (!isCurrent() || button.hasAttribute("aria-disabled")) return;
     button.setAttribute("aria-disabled", "true");
     result.textContent = `${label}을 불러오는 중…`;
-    const now = new Date();
     try {
-      const payload = upcoming ? await notifications.upcoming(id)
-        : await notifications.history(new Date(now.getTime() - 30 * 86400000).toISOString(), now.toISOString(), id);
+      const payload = upcoming ? await notifications.upcoming(id) : await notifications.recent(id);
       if (!isCurrent() || !section.isConnected) return;
       const rows = payload?.notifications;
       if (payload?.schedule_id !== id || !Array.isArray(rows) || rows.some((row) => row?.schedule_id !== id || row.is_test)) {
@@ -330,9 +328,9 @@ function scheduleNotifications(id, notifications, isCurrent, upcoming) {
         button.textContent = "다시 시도";
         return;
       }
-      if (upcoming) {
+      if (payload.view) {
         const display = (page) => {
-          result.innerHTML = upcomingView(page, false);
+          result.innerHTML = notificationPageView(page, false);
           bindPreviewPages(result, page, notifications, id, isCurrent, display);
         };
         display({ ...payload, positions: [] });
@@ -343,9 +341,10 @@ function scheduleNotifications(id, notifications, isCurrent, upcoming) {
         return `<li class="schedule-item"><div><strong>${deliverySummary(row)}</strong><p>${escapeHtml(time)} · 시도 ${Number(row.attempt_count) || 0}회</p></div></li>`;
       }).join("")}</ul>` : "최근 30일간 알림 기록이 없습니다.";
       button.textContent = `${label} 새로고침`;
-    } catch {
+    } catch (error) {
       if (!isCurrent() || !section.isConnected) return;
       result.textContent = upcoming ? "이 일정의 예정 알림을 확인할 수 없습니다. 잠시 후 다시 시도하세요."
+        : error.cause === "invalid_history" ? "이 일정에 해당하는 알림 기록인지 확인할 수 없습니다."
         : "지금은 알림 기록을 불러올 수 없습니다. 잠시 후 다시 시도하세요.";
       button.textContent = "다시 시도";
     } finally {
@@ -383,18 +382,20 @@ function bindPreviewPages(container, page, client, scheduleId, isCurrent, displa
     if (button.dataset.pageAction === "next") {
       const last = page.notifications.at(-1);
       positions.push({ cursor: page.next_cursor, from: page.from, to: page.to, timezone: page.timezone,
-        scheduled_at: last.scheduled_at, dispatch_id: last.dispatch_id });
+        scheduled_at: last.scheduled_at ?? last.created_at, dispatch_id: last.dispatch_id });
     } else if (button.dataset.pageAction === "back") positions.pop();
     else positions.length = 0;
     navigation.setAttribute("aria-busy", "true");
     for (const element of buttons) element.disabled = true;
-    status.textContent = "예정 알림을 불러오는 중…";
+    const recent = page.view === "recent";
+    status.textContent = recent ? "알림 기록을 불러오는 중…" : "예정 알림을 불러오는 중…";
     try {
-      const next = await client.upcoming(scheduleId, positions.at(-1));
+      const next = recent ? await client.recent(scheduleId, positions.at(-1))
+        : await client.upcoming(scheduleId, positions.at(-1));
       if (!active()) return;
       if (next.next_cursor && positions.some((item) => item.cursor === next.next_cursor)) throw new Error("invalid_cursor");
       display({ ...next, positions });
-      container.querySelector(".upcoming-overview")?.focus();
+      container.querySelector(".upcoming-overview, .recent-overview")?.focus();
     } catch (error) {
       if (!active()) return;
       status.textContent = error.code === "invalid_cursor"
@@ -408,25 +409,59 @@ function bindPreviewPages(container, page, client, scheduleId, isCurrent, displa
   });
 }
 
-function upcomingView(preview, showDetails) {
+function pageNavigation({ positions, next_cursor, notifications, view }) {
+  const page = positions.length + 1;
+  if (page === 1 && !next_cursor) return "";
+  const empty = view === "recent" ? "더 이상 알림 기록이 없습니다." : "더 이상 예정된 알림이 없습니다.";
+  return `<div data-preview-pages>
+    <button type="button" class="btn btn-secondary" data-page-action="first" ${page < 3 ? "hidden" : ""}>처음부터</button>
+    ${page > 1 ? '<button type="button" class="btn btn-secondary" data-page-action="back">이전</button>' : ""}
+    ${next_cursor ? '<button type="button" class="btn btn-secondary" data-page-action="next">다음</button>' : ""}
+    <span role="status">${notifications.length ? "페이지당 최대 100건" : empty}</span>
+  </div>`;
+}
+
+const notificationReasons = new Map([
+  ["do_not_disturb", "방해 금지 시간"], ["grace_expired", "발송 시간 경과"],
+  ["channel_not_connected", "연결된 채널 없음"], ["consent_revoked", "수신 동의 해제"],
+  ["stale_dispatch", "알림 변경"], ["stale_schedule", "일정 변경"],
+  ["provider_unavailable", "채널 사용 불가"], ["retry_exhausted", "재시도 횟수 초과"],
+]);
+
+function notificationPageView(preview, showDetails) {
   const { notifications, timezone, has_more, next_cursor, positions } = preview;
   const page = positions.length + 1;
   const paged = page > 1 || next_cursor;
-  if (!notifications.length && page === 1) return "<p>앞으로 30일 동안 예정된 알림이 없습니다.</p>";
+  const recent = preview.view === "recent";
+  if (!notifications.length && page === 1) {
+    if (recent) return showDetails ? "<p>최근 알림 이력이 없습니다.</p>" : "<p>최근 30일간 알림 기록이 없습니다.</p>";
+    return "<p>앞으로 30일 동안 예정된 알림이 없습니다.</p>";
+  }
   const blocked = notifications.filter((item) => item.quiet_hours_match).length;
   const formatter = new Intl.DateTimeFormat("ko-KR", {
     timeZone: timezone, month: "long", day: "numeric", weekday: "short",
     hour: "2-digit", minute: "2-digit", hour12: displayPrefs.hourCycle === "12",
   });
+  if (recent) {
+    return `<div class="recent-overview" tabindex="-1">
+      <strong>${paged ? page + "페이지 · " : ""}알림 기록 ${notifications.length}건</strong>
+      <p class="muted">${escapeHtml(timezone)} 기준 · 최근 30일 · 최신순</p>
+      ${pageNavigation(preview)}
+    </div><ul class="schedule-list notification-list recent-list">${notifications.map((item) => {
+      const at = item.scheduled_at ?? item.created_at;
+      const reason = notificationReasons.get(item.reason_code);
+      const channel = item.channel === "push" ? "푸시" : item.channel === "email" ? "이메일" : "Telegram";
+      return `<li class="schedule-item">
+        <div><strong>${item.is_test ? '<span class="test-label">테스트</span> ' : ""}${deliverySummary({ ...item, channel })}</strong>
+          <p><time datetime="${at}">${escapeHtml(formatter.format(new Date(at)))}</time> · 시도 ${item.attempt_count}회${reason ? " · " + reason : ""}</p></div>
+        ${showDetails && item.schedule_id ? `<button class="btn btn-secondary" data-detail-id="${item.schedule_id}" type="button">상세</button>` : ""}
+      </li>`;
+    }).join("")}</ul>`;
+  }
   return `<div class="upcoming-overview" tabindex="-1">
     <strong>${paged ? page + "페이지 · " : ""}예정 알림 ${notifications.length}건 · 방해 금지 ${blocked}건</strong>
     <p class="muted">${escapeHtml(timezone)} 기준입니다. 실제 발송은 알림 시점의 채널과 수신 설정에 따라 달라집니다.</p>
-    ${paged ? `<div data-preview-pages>
-      <button type="button" class="btn btn-secondary" data-page-action="first" ${page < 3 ? "hidden" : ""}>처음부터</button>
-      ${page > 1 ? '<button type="button" class="btn btn-secondary" data-page-action="back">이전</button>' : ""}
-      ${next_cursor ? '<button type="button" class="btn btn-secondary" data-page-action="next">다음</button>' : ""}
-      <span role="status">${notifications.length ? "페이지당 최대 100건" : "더 이상 예정된 알림이 없습니다."}</span>
-    </div>` : has_more ? "<p>가까운 순으로 100건을 표시합니다. 해당 일정 상세에서 더 확인할 수 있습니다.</p>" : ""}
+    ${pageNavigation(preview) || (has_more ? "<p>가까운 순으로 100건을 표시합니다. 해당 일정 상세에서 더 확인할 수 있습니다.</p>" : "")}
     </div><ul class="schedule-list notification-list upcoming-list">${notifications.map((item) =>
       `<li class="schedule-item">
         <div><strong><time datetime="${item.scheduled_at}">${escapeHtml(formatter.format(new Date(item.scheduled_at)))}</time></strong>
@@ -438,7 +473,7 @@ function upcomingView(preview, showDetails) {
 function historyView(state) {
   if (state.notificationHistoryLoading) return loadingMarkup();
   if (state.notificationHistoryError) return `<p class="alert error" role="alert">${escapeHtml(state.notificationHistoryError)}</p>`;
-  if (state.notificationHistoryWindow === "upcoming" && state.upcoming) return upcomingView(state.upcoming, true);
+  if (state.notificationPage) return notificationPageView(state.notificationPage, true);
   return `<ul class="schedule-list notification-list">${state.notificationHistory.map((item) =>
     `<li class="schedule-item"><div><strong>${deliverySummary(item)}</strong><p>${escapeHtml(new Date(item.scheduled_at || item.created_at).toLocaleString("ko-KR"))}</p></div><span>시도 ${Number(item.attempt_count) || 0}회</span></li>`
   ).join("") || "<li>최근 알림 이력이 없습니다.</li>"}</ul>`;
@@ -659,7 +694,7 @@ function init() {
     reminderAvailabilityLoading: false, reminderAvailabilityAt: 0, reminderAvailabilityError: "",
     telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(),
     notificationPrefs: null, notificationHistory: [], notificationHistoryWindow: "recent",
-    upcoming: null, notificationHistoryLoading: false, notificationHistoryError: "",
+    notificationPage: null, notificationHistoryLoading: false, notificationHistoryError: "",
     extract: {
       text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false,
       candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0,
@@ -1635,11 +1670,11 @@ function init() {
     finally { if (sessionVersion === auth.sessionVersion && !application.hidden && currentRoute() === "settings") render(); }
   };
   const bindSettingsPages = () => {
-    const page = state.upcoming;
+    const page = state.notificationPage;
     if (!page) return;
     bindPreviewPages(view.querySelector("[data-history-results]"), page, notifications, undefined,
-      () => currentRoute() === "settings" && !application.hidden && state.upcoming === page,
-      (next) => { state.upcoming = next; renderHistory(); });
+      () => currentRoute() === "settings" && !application.hidden && state.notificationPage === page,
+      (next) => { state.notificationPage = next; renderHistory(); });
   };
   const renderHistory = () => {
     if (currentRoute() !== "settings") return;
@@ -1660,19 +1695,13 @@ function init() {
     state.notificationHistoryLoading = true;
     state.notificationHistoryError = "";
     state.notificationHistory = [];
-    state.upcoming = null;
+    state.notificationPage = null;
     renderHistory();
     try {
-      if (upcoming) {
-        const preview = await notifications.upcoming();
-        if (current()) state.upcoming = { ...preview, positions: [] };
-      } else {
-        const now = new Date();
-        const start = new Date(now.getTime() - 30 * 86400000);
-        const result = await notifications.history(start.toISOString(), now.toISOString());
-        if (!Array.isArray(result?.notifications) || result.view === "upcoming") throw new Error("invalid_response");
-        if (current()) state.notificationHistory = result.notifications;
-      }
+      const result = upcoming ? await notifications.upcoming() : await notifications.recent();
+      if (!current()) return;
+      if (result.view) state.notificationPage = { ...result, positions: [] };
+      else state.notificationHistory = result.notifications;
     } catch (error) {
       if (!current()) return;
       state.notificationHistoryError = upcoming
