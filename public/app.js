@@ -214,7 +214,9 @@ export class AuthClient {
   }
 
   async login(credentials) {
+    const version = this.sessionVersion;
     const pair = await this.request("/login", credentials);
+    if (version !== this.sessionVersion) throw new Error("로그인 상태가 변경되었습니다.");
     this.saveTokenPair(pair);
     this.sessionVersion++;
     return pair;

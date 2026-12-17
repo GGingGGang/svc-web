@@ -69,6 +69,17 @@ test("login saves the access and refresh pair in session storage", async () => {
   assert.equal(client.hasSession(), true);
 });
 
+test("a login completing after credentials are cleared cannot reinstate a previous identity", async () => {
+  let resolve;
+  const client = new AuthClient({ storage: storage(), fetchImpl: () => new Promise(done => { resolve = done; }) });
+  const pending = client.login({ email: "first@example.test", password: "secret" });
+  client.clear();
+  resolve(tokenResponse());
+  await assert.rejects(pending, /로그인 상태가 변경/);
+  assert.equal(client.hasSession(), false);
+  assert.equal(client.getAccessToken(), null);
+});
+
 test("session management uses bearer authentication and encodes family IDs", async () => {
   const calls = [];
   const client = new AuthClient({ storage: storage(), fetchImpl: async (url, options) => {
