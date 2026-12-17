@@ -352,3 +352,58 @@ test("a pending refresh cannot retry an old request under a new login", async ()
   assert.equal(auth.getAccessToken(), "access-2");
   assert.deepEqual(calls, ["Bearer access-1"]);
 });
+
+test("bounded lists and exports omit all sources, and reject unscoped list results", async () => {
+  const calls = [];
+  const schedules = [];
+  const client = new ScheduleClient({
+    authClient: { getAccessToken: () => "test" },
+    fetchImpl: async (url) => {
+      const request = new URL(url);
+      calls.push(request.searchParams);
+      if (!request.pathname.endsWith(".ics")) return Response.json({ schedules });
+      const source = request.searchParams.get("source");
+      const marker = source ? "X-PLANNED-SOURCE:" + source + "\r\n" : "";
+      return new Response("BEGIN:VCALENDAR\r\n" + marker + "END:VCALENDAR\r\n");
+    }
+  });
+  const dates = { from: "2030-04-01T00:00:00Z", to: "2030-04-02T00:00:00Z" };
+  for (const source of ["", "manual", "ics", "ai"]) {
+    await client.listPage({ ...dates, source });
+    await client.exportICS({ ...dates, source, timezone: "Asia/Seoul" });
+    assert.equal(calls.at(-1).get("timezone"), "Asia/Seoul");
+    assert.deepEqual(calls.splice(0).map((query) => query.get("source")), [source || null, source || null]);
+  }
+  for (const item of [{ id: "missing" }, { id: "other", source: "manual" }]) {
+    schedules.splice(0, schedules.length, item);
+    await assert.rejects(client.listPage({ ...dates, source: "ics" }), { cause: "source_mismatch" });
+  }
+});
+
+test("history requests keep the schedule filter separate from account history", async () => {
+  const queries = [];
+  const client = new NotifyClient({
+    authClient: { getAccessToken: () => "test" },
+    fetchImpl: async (url, options) => {
+      assert.equal(options.method, "GET");
+      queries.push(Object.fromEntries(new URL(url, "https://api.example.test").searchParams));
+      return Response.json({ notifications: [] });
+    }
+  });
+  const id = "12345678-1234-4567-890a-123456789abc";
+  await client.history("from", "to", id);
+  await client.history("from", "to");
+  assert.deepEqual(queries, [{ from: "from", to: "to", schedule_id: id }, { from: "from", to: "to" }]);
+});
+
+test("scoped calendar export requires one matching calendar-level marker before events", async () => {
+  const marker = "X-PLANNED-SOURCE:ai";
+  const event = "BEGIN:VEVENT\n" + marker + "\nEND:VEVENT";
+  for (const body of ["", "X-PLANNED-SOURCE:manual", marker + "\n" + marker, event, marker + "\n" + event]) {
+    const client = new ScheduleClient({
+      authClient: { getAccessToken: () => "test" },
+      fetchImpl: async () => new Response("BEGIN:VCALENDAR\n" + body + "\nEND:VCALENDAR\n")
+    });
+    await assert.rejects(client.exportICS({ from: "from", to: "to", source: "ai" }), { cause: "source_mismatch" });
+  }
+});
