@@ -84,6 +84,30 @@ test("refresh rotates the stored pair and clears an invalid session", async () =
   assert.equal(client.hasSession(), false);
 });
 
+test("session label and planning updates send only their own fields", async () => {
+  const calls = [];
+  const client = new AuthClient({ storage: storage(), fetchImpl: async (url, options) => {
+    if (url.endsWith("/login")) return tokenResponse();
+    assert.equal(options.headers.Authorization, "Bearer access-1");
+    calls.push([options.method, new URL(url).pathname, options.body && JSON.parse(options.body)]);
+    return Response.json({});
+  } });
+  await client.login({ email: "user@example.test", password: "secret" });
+  await client.setSessionLabel("a/b", "태블릿");
+  await client.setSessionLabel("a/b", null);
+  await client.getPlanningDefaults();
+  const hours = { start_time: "07:30", end_time: "12:20", duration_minutes: 25 };
+  await client.savePlanningDefaults({ ...hours, date: "2030-05-31", timezone: "Europe/London", reset: true });
+  await client.resetPlanningDefaults();
+  assert.deepEqual(calls, [
+    ["PATCH", "/v1/auth/sessions/a%2Fb", { label: "태블릿" }],
+    ["PATCH", "/v1/auth/sessions/a%2Fb", { label: null }],
+    ["GET", "/v1/auth/account/planning", undefined],
+    ["PUT", "/v1/auth/account/planning", hours],
+    ["PUT", "/v1/auth/account/planning", { reset: true }],
+  ]);
+});
+
 test("lost refresh response clears the uncertain token instead of sending it again", async () => {
   let refreshCalls = 0;
   const client = new AuthClient({
@@ -406,6 +430,44 @@ test("history requests keep the schedule filter separate from account history", 
   await client.history("from", "to", id);
   await client.history("from", "to");
   assert.deepEqual(queries, [{ from: "from", to: "to", schedule_id: id }, { from: "from", to: "to" }]);
+});
+
+test("upcoming previews validate the server window, schedule scope, ordering and delivery hints", async () => {
+  const id = "12345678-1234-4567-890a-123456789abc";
+  const first = "12345678-1234-4567-890a-123456789001";
+  const second = "12345678-1234-4567-890a-123456789002";
+  const row = {
+    schedule_id: id, id: first, dispatch_id: first, scheduled_at: "2031-01-01T00:00:00.000Z",
+    channel: "telegram", status: "pending", is_test: false, quiet_hours_match: true, delivery_hint: "quiet_hours",
+  };
+  const next = { ...row, id: second, dispatch_id: second };
+  const valid = {
+    from: "2031-01-01T00:00:00.000Z", to: "2031-01-31T00:00:00.000Z", timezone: "UTC",
+    view: "upcoming", has_more: false, schedule_id: id, notifications: [row, next],
+  };
+  let payload = valid;
+  const client = new NotifyClient({
+    authClient: { getAccessToken: () => "test" },
+    fetchImpl: async (url, options) => {
+      assert.equal(options.method, "GET");
+      assert.equal(options.headers.Authorization, "Bearer test");
+      assert.deepEqual(Object.fromEntries(new URL(url, "https://api.example.test").searchParams),
+        { view: "upcoming", days: "30", limit: "100", schedule_id: id });
+      return Response.json(payload);
+    },
+  });
+  assert.deepEqual(await client.upcoming(id), valid);
+  for (const malformed of [
+    { view: undefined }, { schedule_id: undefined }, { timezone: "Unknown/Zone" }, { has_more: true },
+    { to: "2031-02-01T00:00:00.000Z" }, { notifications: [row, row] }, { notifications: [next, row] },
+    ...[{ schedule_id: first }, { status: "sent" }, { is_test: true }, { quiet_hours_match: "true" },
+      { delivery_hint: "eligible" }, { delivery_hint: "sent" }, { scheduled_at: valid.to },
+      { channel: "email" }, { channel: "<svg>" }, { scheduled_at: "2031-02-30T00:00:00.000Z" }]
+      .map((change) => ({ notifications: [{ ...row, ...change }] })),
+  ]) {
+    payload = { ...valid, ...malformed };
+    await assert.rejects(client.upcoming(id), /예정 알림/);
+  }
 });
 
 test("scoped calendar export requires one matching calendar-level marker before events", async () => {

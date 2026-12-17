@@ -1,0 +1,315 @@
+const minute = 60000;
+const invalidResult = "조회 조건과 맞지 않는 결과입니다. 다시 조회해 주세요.";
+
+function clock(timezone) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  const wall = (instant) => {
+    const p = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, value]));
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
+  };
+  // Match core's offset sampling, including zones with half-hour DST transitions.
+  const resolve = (value, fold = "") => {
+    const local = value.length === 16 ? value + ":00" : value;
+    const base = Date.parse(local + "Z");
+    if (!Number.isFinite(base)) return NaN;
+    const offsets = new Set([-48, -24, -6, 0, 6, 24, 48].map((hour) => {
+      const sample = base + hour * 3600000;
+      return Date.parse(wall(sample) + "Z") - sample;
+    }));
+    const choices = Array.from(offsets, (offset) => base - offset)
+      .filter((instant) => wall(instant) === local).sort((a, b) => a - b);
+    if (choices.length === 1 && !fold) return choices[0];
+    if (choices.length === 2 && fold === "earlier") return choices[0];
+    if (choices.length === 2 && fold === "later") return choices[1];
+    return NaN;
+  };
+  return { wall, resolve };
+}
+
+// The same wall time can be both endpoints of a valid hour during a fall-back.
+export function orderedFoldTimes(values) {
+  try {
+    const { resolve } = clock(values.timezone);
+    return resolve(values.start_at, values.start_fold) < resolve(values.end_at, values.end_fold);
+  } catch { return false; }
+}
+
+const defaultHours = { start_time: "09:00", end_time: "18:00", duration_minutes: 60 };
+const minutes = (text) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
+
+export function validHours(value) {
+  const time = (text) => typeof text === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text);
+  return time(value?.start_time) && time(value.end_time) && Number.isInteger(value.duration_minutes)
+    && value.duration_minutes >= 1 && value.duration_minutes <= Math.min(720, minutes(value.end_time) - minutes(value.start_time));
+}
+
+export function initialWindow(timezone, now = Date.now(), preferences = defaultHours) {
+  const { start_time, end_time, duration_minutes } = validHours(preferences) ? preferences : defaultHours;
+  const local = clock(timezone).wall(now);
+  const day = Date.parse(local.slice(0, 10) + "T00:00Z");
+  const next = Math.ceil((Date.parse(local + "Z") - day + 1000) / (15 * minute)) * 15;
+  const tomorrow = next + duration_minutes > minutes(end_time);
+  const start = tomorrow ? minutes(start_time) : Math.max(minutes(start_time), next);
+  return {
+    date: new Date(day + (tomorrow ? 86400000 : 0)).toISOString().slice(0, 10),
+    timezone, start_time: new Date(start * minute).toISOString().slice(11, 16),
+    end_time, duration_minutes,
+  };
+}
+
+function utc(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return NaN;
+  const instant = Date.parse(value);
+  return Number.isFinite(instant) && new Date(instant).toISOString().slice(0, 19) === value.slice(0, 19) ? instant : NaN;
+}
+
+export function checkedSlots(payload, query) {
+  const reject = () => { throw new Error(invalidResult, { cause: "invalid_slots" }); };
+  if (!Array.isArray(payload?.slots) || payload.slots.length > 1001 ||
+      Object.entries(query).some(([key, value]) => payload[key] !== value)) reject();
+  const { resolve, wall } = clock(query.timezone);
+  const from = resolve(query.date + "T" + query.start_time);
+  const to = resolve(query.date + "T" + query.end_time);
+  if (!(from < to)) reject();
+  let previousEnd = from;
+  return payload.slots.map((slot) => {
+    const start = utc(slot?.start_at);
+    const end = utc(slot?.end_at);
+    const until = utc(slot?.available_until);
+    if (!(start >= previousEnd && end <= until && until <= to) || end - start !== query.duration_minutes * minute) reject();
+    previousEnd = until;
+    const draft = { timezone: query.timezone };
+    for (const [name, instant] of [["start", start], ["end", end]]) {
+      const local = wall(instant).slice(0, 16);
+      const fold = slot[name + "_fold"];
+      if (local.slice(0, 10) !== query.date || ![undefined, "earlier", "later"].includes(fold) || resolve(local, fold) !== instant) reject();
+      draft[name + "_at"] = local;
+      if (fold) draft[name + "_fold"] = fold;
+    }
+    return { draft, until: wall(until).slice(11, 16), remaining: Math.floor((until - end) / minute) };
+  });
+}
+
+function failureMessage(error) {
+  if (error.cause === "invalid_slots") return invalidResult;
+  if (error.code === "availability_limit_exceeded") return "확정 일정이 1,000건을 넘습니다. 조회 범위를 줄여 주세요.";
+  if (error.code === "nonexistent_local_time") return "시간대 변경으로 존재하지 않는 시각입니다. 다른 시작·종료 시각을 선택하세요.";
+  if (error.code === "ambiguous_local_time") return "시간대 변경으로 두 번 나타나는 시각입니다. 중복 구간 밖으로 조회 범위를 넓혀 주세요.";
+  if (error.status === 400) return "날짜·시간대·조회 범위와 필요한 시간을 확인하세요.";
+  if (error.status === 401) return "로그인이 만료되었습니다. 다시 로그인하세요.";
+  return "빈 시간을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.";
+}
+
+function timeLabel(value, fold) {
+  return value.slice(11, 16) + (fold ? (fold === "earlier" ? " (첫 번째)" : " (두 번째)") : "");
+}
+
+function slotRow({ draft, until, remaining }, choose) {
+  const row = document.createElement("li");
+  const time = timeLabel(draft.start_at, draft.start_fold) + " – " + timeLabel(draft.end_at, draft.end_fold);
+  row.innerHTML = '<div><strong></strong><small></small></div><button class="btn btn-secondary" type="button">이 시간 선택</button>';
+  row.querySelector("strong").textContent = time;
+  row.querySelector("small").textContent = remaining ? `${until}까지 비어 있음 · 종료 후 ${remaining}분 여유` : "이 구간에 딱 맞아요";
+  const button = row.querySelector("button");
+  button.setAttribute("aria-label", "이 시간 선택 · " + time + " 일정 초안 만들기");
+  button.addEventListener("click", () => choose(draft));
+  return row;
+}
+
+export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent, choose }) {
+  const panel = document.createElement("details");
+  panel.className = "card availability";
+  panel.innerHTML = `
+    <summary>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l3 2m2 3 6 6"/></svg>
+      <strong>빈 시간 찾기</strong><span>원하는 길이만큼 비어 있는 시간을 찾아보세요</span>
+    </summary>
+    <form data-availability aria-label="빈 시간 찾기">
+      <label class="field">날짜<input class="input" type="date" name="date" min="1000-01-01" max="9999-12-31" required></label>
+      <label class="field">시간대 (IANA)<input class="input" name="timezone" list="availability-zones" maxlength="64" required></label>
+      <datalist id="availability-zones"></datalist>
+      <label class="field">조회 시작<input class="input" type="time" name="start_time" required></label>
+      <label class="field">조회 종료<input class="input" type="time" name="end_time" required></label>
+      <label class="field">필요한 시간 (분)<input class="input" type="number" name="duration_minutes" min="1" max="720" required></label>
+      <button type="submit" class="btn btn-primary">조회하기</button>
+    </form>
+    <div class="planning-defaults">
+      <button type="button" data-plan-toggle aria-expanded="false" aria-controls="planning-actions">내 기본 시간</button>
+      <span data-plan-summary></span>
+      <div id="planning-actions" hidden>
+        <p>조회 시작·종료와 필요한 시간을 계정에 저장합니다. 날짜와 시간대는 바뀌지 않습니다.</p>
+        <div class="planning-buttons">
+          <button type="button" class="btn btn-secondary" data-plan-apply>기본 시간 적용</button>
+          <button type="button" class="btn btn-secondary" data-plan-save>현재 값 저장</button>
+          <button type="button" class="btn btn-secondary" data-plan-reset>초기화</button>
+        </div>
+      </div>
+      <p data-plan-feedback aria-live="polite"></p>
+    </div>
+    <p class="muted">확정 일정만 반영합니다. 종일 일정은 하루 전체를, 종료 시각이 없는 일정은 30분을 사용합니다.</p>
+    <p role="status" aria-live="polite"></p>
+    <ul aria-label="추천 시간"></ul>`;
+  const form = panel.querySelector("form");
+  const button = form.querySelector("button");
+  const message = panel.querySelector("[role=status]");
+  const list = panel.querySelector("ul");
+  for (const zone of zones) panel.querySelector("datalist").append(new Option(zone, zone));
+  for (const [name, value] of Object.entries(initialWindow(timezone))) form.elements[name].value = value;
+
+  let pending;
+  const reset = () => {
+    pending?.abort();
+    pending = null;
+    list.replaceChildren();
+    message.textContent = "";
+    message.className = "";
+    button.disabled = false;
+    button.textContent = "조회하기";
+    list.removeAttribute("aria-busy");
+    for (const input of form.querySelectorAll("input")) input.setCustomValidity("");
+  };
+  const toggle = panel.querySelector("[data-plan-toggle]");
+  const actions = panel.querySelector("#planning-actions");
+  const summary = panel.querySelector("[data-plan-summary]");
+  const feedback = panel.querySelector("[data-plan-feedback]");
+  const apply = panel.querySelector("[data-plan-apply]");
+  const save = panel.querySelector("[data-plan-save]");
+  const restore = panel.querySelector("[data-plan-reset]");
+  let preferences;
+  let defaultRequest = false;
+  let touched = false;
+  let dateSelected = false;
+  const applyHours = (value) => {
+    reset();
+    for (const field of Object.keys(defaultHours)) form.elements[field].value = value[field];
+  };
+  const updatePreferences = async (action) => {
+    if (defaultRequest || !panel.isConnected || !isCurrent()) return;
+    const fields = Object.fromEntries(new FormData(form));
+    fields.duration_minutes = Number(fields.duration_minutes);
+    if (action === "save" && !validHours(fields)) {
+      feedback.textContent = "조회 구간 안에 필요한 시간(1~720분)이 들어가도록 입력하세요.";
+      return;
+    }
+    if (action === "reset" && !confirm("다른 기기에도 적용되는 기본 시간을 09:00~18:00, 60분으로 초기화할까요?")) return;
+    defaultRequest = true;
+    apply.disabled = save.disabled = restore.disabled = true;
+    feedback.textContent = action === "load" ? "기본 시간을 불러오는 중…" : "기본 시간을 저장하는 중…";
+    try {
+      const value = await (action === "load" ? auth.getPlanningDefaults()
+        : action === "save" ? auth.savePlanningDefaults(fields) : auth.resetPlanningDefaults());
+      if (!isCurrent() || !panel.isConnected) return;
+      if (!validHours(value) || !value.timezone || typeof value.timezone !== "string") throw new Error("invalid_defaults");
+      clock(value.timezone);
+      const expected = action === "reset" ? defaultHours : fields;
+      if (action !== "load" && Object.keys(defaultHours).some((key) => value[key] !== expected[key])) throw new Error("unexpected_defaults");
+      preferences = value;
+      summary.textContent = `${value.start_time} – ${value.end_time} · ${value.duration_minutes}분`;
+      if (action === "load" && !touched && !pending && panel.open) {
+        // An explicit date from the dashboard must not advance to tomorrow.
+        if (dateSelected) applyHours(value);
+        else {
+          const defaults = initialWindow(timezone, Date.now(), value);
+          form.elements.date.value = defaults.date;
+          applyHours(defaults);
+        }
+      }
+      feedback.textContent = action === "load" ? "" : action === "reset"
+        ? "계정 기본 시간을 초기화했습니다. 현재 조회 조건은 유지됩니다." : "기본 시간을 계정에 저장했습니다.";
+    } catch {
+      if (!isCurrent() || !panel.isConnected) return;
+      feedback.textContent = action === "load" ? "기본 시간을 불러오지 못했습니다. 직접 입력해서 조회할 수 있습니다."
+        : "기본 시간의 저장 결과를 확인하지 못했습니다. 다시 불러와 확인하세요.";
+      preferences = null;
+      summary.textContent = "";
+    } finally {
+      defaultRequest = false;
+      apply.textContent = preferences ? "기본 시간 적용" : "다시 불러오기";
+      apply.disabled = save.disabled = restore.disabled = false;
+    }
+  };
+  toggle.addEventListener("click", () => {
+    actions.hidden = !actions.hidden;
+    toggle.setAttribute("aria-expanded", String(!actions.hidden));
+  });
+  apply.addEventListener("click", () => {
+    if (!preferences) return void updatePreferences("load");
+    touched = true;
+    applyHours(preferences);
+    feedback.textContent = "선택한 날짜와 시간대에 기본 시간을 적용했습니다.";
+  });
+  save.addEventListener("click", () => void updatePreferences("save"));
+  restore.addEventListener("click", () => void updatePreferences("reset"));
+  form.addEventListener("input", () => {
+    touched = true;
+    reset();
+    if (preferences) feedback.textContent = "";
+  });
+  panel.addEventListener("toggle", () => {
+    if (!panel.open) reset();
+    else if (!preferences) void updatePreferences("load");
+  });
+  const openDate = (date, zone) => {
+    if (!isCurrent()) return;
+    reset();
+    dateSelected = true;
+    form.elements.date.value = date;
+    form.elements.timezone.value = zone;
+    if (!touched) applyHours(preferences || defaultHours);
+    panel.open = true;
+    panel.scrollIntoView({ block: "start" });
+    form.elements.date.focus({ preventScroll: true });
+  };
+  const invalid = (name, reason) => {
+    form.elements[name].setCustomValidity(reason);
+    form.elements[name].reportValidity();
+  };
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (pending || !isCurrent()) return;
+    touched = true;
+    reset();
+    const query = Object.fromEntries(new FormData(form));
+    query.duration_minutes = Number(query.duration_minutes);
+    query.timezone = query.timezone.trim();
+    if (!query.timezone || /^[+-]/.test(query.timezone)) return invalid("timezone", "도시의 시간대를 선택하세요.");
+    try { clock(query.timezone); }
+    catch { return invalid("timezone", "Asia/Seoul처럼 올바른 IANA 시간대를 입력하세요."); }
+    if (query.start_time >= query.end_time) return invalid("end_time", "종료 시각은 같은 날의 시작 시각보다 늦어야 합니다.");
+    const controller = new AbortController();
+    pending = controller;
+    const current = () => isCurrent() && pending === controller && panel.isConnected && panel.open;
+    button.disabled = true;
+    button.textContent = "조회 중…";
+    list.setAttribute("aria-busy", "true");
+    message.textContent = "빈 시간을 찾고 있습니다.";
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const payload = await schedules.availability(query, signal);
+      if (!current()) return;
+      const slots = checkedSlots(payload, query);
+      message.textContent = slots.length
+        ? `${query.date} · ${query.timezone} · ${query.duration_minutes}분 일정 ${slots.length}개 추천\n구간별 첫 시작 시각입니다. 선택하면 일정 초안이 열립니다.`
+        : "조건에 맞는 빈 시간이 없습니다. 조회 범위를 넓히거나 필요한 시간을 줄여 보세요.";
+      for (const slot of slots) list.append(slotRow(slot, (draft) => {
+        if (panel.open && panel.isConnected && isCurrent()) choose(draft);
+      }));
+    } catch (error) {
+      if (!current()) return;
+      message.textContent = failureMessage(error);
+      message.className = "alert error";
+      button.textContent = "다시 시도";
+    } finally {
+      if (pending === controller) {
+        pending = null;
+        button.disabled = false;
+        if (button.textContent !== "다시 시도") button.textContent = "다시 조회";
+        list.removeAttribute("aria-busy");
+      }
+    }
+  });
+  return { panel, reset, timezone, openDate };
+}

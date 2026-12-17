@@ -26,7 +26,7 @@ async function mockApi(page) {
     let body;
     try { body = request.postDataJSON(); } catch { body = null; }
     state.calls.push({ path: url.pathname, method, body, headers: request.headers(), query: url.search });
-    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': request.headers().origin, 'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Authorization,Content-Type,Idempotency-Key,X-Gemini-Key,X-Deletion-Receipt' } });
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': request.headers().origin, 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Authorization,Content-Type,Idempotency-Key,X-Gemini-Key,X-Deletion-Receipt' } });
     if (url.pathname.endsWith("/login")) {
       if (state.loginStatus === 200) state.account = body.email === "second@example.test" ? { id: "user-b", email: body.email, display_name: "User B", timezone: "UTC" } : { id: "test-user", email: body.email, display_name: "Test User", timezone: "Asia/Seoul" };
       return route.fulfill({ status: state.loginStatus, json: state.loginStatus === 200 ? tokens : { error: "invalid_credentials" } });
@@ -34,6 +34,13 @@ async function mockApi(page) {
     if (url.pathname.endsWith("/refresh")) return route.fulfill({ status: state.refreshStatus, json: state.refreshStatus === 200 ? tokens : { error: "invalid_refresh_token" } });
     if (url.pathname.endsWith("/register")) return route.fulfill({ status: state.registerStatus, json: state.registerStatus === 201 ? { id: "test-user", verification_required: true } : state.registerStatus === 400 ? { statusCode: 400, error: "Bad Request", message: state.registerMessage } : { error: "email_already_registered" } });
     if (url.pathname === "/v1/auth/account" && method === "GET") return route.fulfill({ status: 200, json: state.account });
+    if (url.pathname === "/v1/auth/account/planning" && ["GET", "PUT"].includes(method)) {
+      if (state.planningGate) await state.planningGate;
+      if (state.planningStatus) return route.fulfill({ status: state.planningStatus, json: { error: "unavailable" } });
+      const hours = { start_time: "09:00", end_time: "18:00", duration_minutes: 60 };
+      if (method === "PUT") state.planning = body.reset ? hours : body;
+      return route.fulfill({ json: { ...(state.planning || hours), timezone: state.account.timezone } });
+    }
     if (url.pathname === "/v1/auth/account" && method === "DELETE") return route.fulfill({ status: 202, json: { deletion_receipt: "opaque-receipt" } });
     if (url.pathname === "/v1/auth/account/deletion" && method === "GET") return route.fulfill({ status: request.headers()["x-deletion-receipt"] === "opaque-receipt" ? 200 : 404, json: { status: "deleting" } });
     if (url.pathname === "/v1/auth/account/deletion/unverified" && method === "POST") return route.fulfill({ status: 202, json: { accepted: true, deletion_receipt: "opaque-receipt" } });
@@ -46,6 +53,14 @@ async function mockApi(page) {
     if (url.pathname === "/v1/auth/password/change" && method === "POST") { if (state.passwordChangeGate) await state.passwordChangeGate; return route.fulfill({ status: 204 }); }
     if (url.pathname.endsWith("/logout")) return route.fulfill({ status: 204 });
     if (url.pathname === "/v1/auth/sessions" && method === "GET") return route.fulfill({ status: 200, json: { sessions: state.sessions } });
+    if (url.pathname.startsWith("/v1/auth/sessions/") && method === "PATCH") {
+      if (state.labelGate) await state.labelGate;
+      const id = decodeURIComponent(url.pathname.split("/").at(-1));
+      const session = state.sessions.find((row) => row.family_id === id);
+      if (!session || state.labelStatus) return route.fulfill({ status: state.labelStatus || 404, json: { error: "label_unavailable" } });
+      session.label = body.label;
+      return route.fulfill({ status: 200, json: { family_id: id, label: body.label } });
+    }
     if (url.pathname === "/v1/auth/sessions/revoke-others" && method === "POST") return route.fulfill({ status: 204 });
     if (url.pathname.startsWith("/v1/auth/sessions/") && method === "DELETE") { if (state.sessionDeleteGate) await state.sessionDeleteGate; state.sessions = state.sessions.filter((session) => session.family_id !== decodeURIComponent(url.pathname.split("/").at(-1))); return route.fulfill({ status: 204 }); }
     if (url.pathname === "/v1/core/status") return route.fulfill({ status: state.serviceStatus.schedules === "unavailable" ? 503 : 200, json: state.serviceStatus });
@@ -58,6 +73,11 @@ async function mockApi(page) {
     if (url.pathname === "/v1/notify/preferences/notifications" && method === "GET") return route.fulfill({ status: 200, json: { quiet_hours: null, timezone: "Asia/Seoul" } });
     if (url.pathname === "/v1/notify/notifications/test" && method === "POST") return route.fulfill({ status: 202, json: { notification_id: "test-1", status: "pending" } });
     if (url.pathname === "/v1/notify/notifications") {
+      if (url.searchParams.get("view") === "upcoming") {
+        if (state.upcomingGate) await state.upcomingGate;
+        if (state.upcomingStatus) return route.fulfill({ status: state.upcomingStatus, json: { error: "upcoming_incomplete" } });
+        return route.fulfill({ status: 200, json: state.upcomingPayload ?? reminderPreview([]) });
+      }
       if (state.historyGate) await state.historyGate;
       return route.fulfill({ status: state.notificationHistoryStatus, json: state.notificationHistoryStatus === 200 ? state.historyPayload ?? { notifications: [] } : { error: "history_incomplete" } });
     }
@@ -122,6 +142,10 @@ async function mockApi(page) {
       state.schedules.push(created);
       return route.fulfill({ status: 201, json: created, headers: { ETag: '"1"' } });
     }
+    if (method === "GET" && url.pathname === "/v1/core/schedules/week-review") {
+      const query = Object.fromEntries(url.searchParams);
+      return route.fulfill(state.weekReview ? await state.weekReview(query) : { json: emptyWeek(query) });
+    }
     if (method === "GET" && url.pathname.startsWith("/v1/core/schedules/")) {
       if (state.detailGate) await state.detailGate;
       if (state.detailStatus !== 200) return route.fulfill({ status: state.detailStatus, json: { error: "inaccessible" } });
@@ -144,6 +168,19 @@ async function mockApi(page) {
     return route.fulfill({ status: 404, json: { error: "unexpected_test_request" } });
   });
   return state;
+}
+
+const previewSchedule = "12345678-1234-4567-890a-123456789abc";
+const previewDispatch = "12345678-1234-4567-890a-123456789111";
+function reminderPreview(rows, extra = {}) {
+  return {
+    view: "upcoming", from: "2030-06-01T00:00:00.000Z", to: "2030-07-01T00:00:00.000Z",
+    timezone: "Asia/Seoul", has_more: false, notifications: rows.map((row) => ({
+      id: previewDispatch, dispatch_id: previewDispatch, schedule_id: previewSchedule, is_test: false,
+      status: "pending", channel: "telegram", delivery_hint: "quiet_hours", scheduled_at: "2030-06-01T14:00:00.000Z",
+      quiet_hours_match: true, ...row,
+    })), ...extra,
+  };
 }
 
 function enableTelegramReminder(state) {
@@ -659,11 +696,250 @@ test("notification history failure does not disable channels and upcoming range 
   await expect(page.locator("[data-connect-telegram]")).toBeEnabled();
   await expect(page.locator("[data-view]")).toContainText("알림 기록 일부를 확인할 수 없습니다");
   await page.locator('[data-history-window="upcoming"]').click();
+  await expect(page.locator("[data-history-results]")).toContainText("예정된 알림이 없습니다");
   const request = state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1);
-  const params = new URLSearchParams(request.query);
-  expect(params.has("schedule_id")).toBe(false);
-  expect(new Date(params.get("to")).getTime() - new Date(params.get("from")).getTime()).toBe(30 * 86400000);
-  expect(Date.parse(params.get("from"))).toBeGreaterThan(Date.parse("2030-06-01T00:00:00Z"));
+  expect(Object.fromEntries(new URLSearchParams(request.query))).toEqual({ view: "upcoming", days: "30", limit: "100" });
+  expect(request.headers.authorization).toBe("Bearer test-access");
+  await expect(page.locator("[data-connect-telegram]")).toBeEnabled();
+});
+
+test("planning defaults follow the account while chosen date and time zone stay local", async ({ page }) => {
+  const state = await mockApi(page);
+  state.planning = { start_time: "11:00", end_time: "16:00", duration_minutes: 35 };
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const panel = page.locator(".availability");
+  const input = (name) => panel.locator('[name="' + name + '"]');
+  const writes = () => state.calls.filter((c) => c.path === "/v1/auth/account/planning" && c.method === "PUT");
+  await panel.locator("summary").click();
+  await expect(panel.locator("[data-plan-summary]")).toHaveText("11:00 – 16:00 · 35분");
+  await expect(input("duration_minutes")).toHaveValue("35");
+  await input("date").fill("2031-05-12");
+  await input("timezone").fill("Europe/London");
+  await input("start_time").fill("10:30");
+  await input("end_time").fill("11:00");
+  await panel.locator("[data-plan-toggle]").click();
+  await panel.locator("[data-plan-save]").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("조회 구간 안에");
+  expect(writes()).toHaveLength(0);
+  await input("duration_minutes").fill("25");
+  await panel.locator("[data-plan-save]").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("계정에 저장");
+  expect(writes().map((c) => c.body)).toEqual([{ start_time: "10:30", end_time: "11:00", duration_minutes: 25 }]);
+  expect(writes()[0].headers.authorization).toBe("Bearer test-access");
+  await expect(input("date")).toHaveValue("2031-05-12");
+  await expect(input("timezone")).toHaveValue("Europe/London");
+  await noPageOverflow(page);
+  await navigate(page, "settings");
+  await navigate(page, "schedules");
+  await panel.locator("summary").click();
+  await expect(input("duration_minutes")).toHaveValue("25");
+  await panel.locator("[data-plan-toggle]").click();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await panel.locator("[data-plan-reset]").click();
+  expect(writes()).toHaveLength(1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await panel.locator("[data-plan-reset]").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("초기화했습니다");
+  expect(writes()[1].body).toEqual({ reset: true });
+  await expect(input("duration_minutes")).toHaveValue("25");
+  await panel.locator("[data-plan-apply]").click();
+  await expect(input("duration_minutes")).toHaveValue("60");
+  await expect(input("start_time")).toHaveValue("09:00");
+  expect(state.schedules).toHaveLength(0);
+});
+
+test("a slow or unavailable planning profile cannot overwrite edited search fields", async ({ page }) => {
+  const state = await mockApi(page);
+  let release;
+  state.planningGate = new Promise((resolve) => { release = resolve; });
+  state.planning = { start_time: "07:00", end_time: "12:00", duration_minutes: 30 };
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const panel = page.locator(".availability");
+  await panel.locator("summary").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("불러오는 중");
+  const duration = panel.locator("[name=duration_minutes]");
+  await duration.fill("90");
+  release();
+  await expect(panel.locator("[data-plan-summary]")).toContainText("30분");
+  await expect(duration).toHaveValue("90");
+  await panel.locator("[data-plan-toggle]").click();
+  state.planningStatus = 503;
+  await panel.locator("[data-plan-save]").click();
+  await expect(panel.locator("[data-plan-feedback]")).toContainText("저장 결과");
+  await expect(duration).toHaveValue("90");
+  await expect(panel.locator("button[type=submit]")).toBeEnabled();
+  state.planningStatus = null;
+  await panel.locator("[data-plan-apply]").click();
+  await expect(panel.locator("[data-plan-summary]")).toContainText("30분");
+  await expect(duration).toHaveValue("90");
+});
+
+test("unavailable reminder channels and missing consent remain separate from quiet hours", async ({ page }) => {
+  const state = await mockApi(page);
+  const ids = ["001", "002", "003"].map((n) => previewDispatch.slice(0, -3) + n);
+  state.upcomingPayload = reminderPreview(["not_connected", "no_consent", "channel_unavailable"].map((delivery_hint, i) => ({
+    id: ids[i], dispatch_id: ids[i], delivery_hint, quiet_hours_match: i === 0, channel: i === 2 ? "email" : "telegram",
+  })));
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await page.locator('[data-history-window="upcoming"]').click();
+  const rows = page.locator("[data-history-results] .upcoming-list li");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toContainText("Telegram · 채널 연결 필요 · 방해 금지 시간");
+  await expect(rows.nth(1)).toContainText("수신 동의 필요");
+  await expect(rows.nth(2)).toContainText("이메일 · 채널 비활성");
+  await expect(page.locator("[data-history-results]")).not.toContainText("발송 접수");
+  await noPageOverflow(page);
+});
+
+test("session labels support Unicode, safe display, cancellation and explicit removal", async ({ page }) => {
+  const state = await mockApi(page);
+  state.sessions[0].is_current = true;
+  state.sessions.push({ ...state.sessions[0], is_current: false, family_id: "session-b", label: "집 PC" });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const row = page.locator(".session-list li").first();
+  const button = row.locator("[data-session-label]");
+  const dialog = page.getByRole("dialog", { name: "로그인 세션 별명" });
+  const input = dialog.getByRole("textbox", { name: "별명" });
+  const patches = () => state.calls.filter((call) => call.method === "PATCH" && call.path.includes("/sessions/"));
+  await expect(button).toHaveText("별명 추가");
+  await button.press("Enter");
+  await expect(input).toBeFocused();
+  for (const bad of ["    ", "😀".repeat(41), "A\u202E B"]) {
+    await input.fill(bad);
+    await input.press("Enter");
+    await expect(dialog.getByRole("alert")).toBeVisible();
+  }
+  expect(patches()).toHaveLength(0);
+  const label = '<img src="bad"> 회사 💻';
+  await input.fill("  " + label + "  ");
+  await input.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(row).toContainText(label);
+  await expect(row.locator("img")).toHaveCount(0);
+  await expect(row).toContainText("현재 세션");
+  await expect(row.locator("[data-revoke-session]")).toHaveCount(0);
+  await expect(button).toBeFocused();
+  expect(patches().map((call) => call.body)).toEqual([{ label }]);
+  await page.locator("[data-refresh-sessions]").click();
+  await expect(button).toHaveText("별명 수정");
+  await button.click();
+  await expect(input).toHaveValue(label);
+  await input.fill("저장하지 않음");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(patches()).toHaveLength(1);
+  await button.click();
+  await dialog.locator("[data-clear-label]").click();
+  await expect(button).toHaveText("별명 추가");
+  expect(patches()[1].body).toEqual({ label: null });
+  await expect(page.locator(".session-list li").last()).toContainText("집 PC");
+  await noPageOverflow(page);
+});
+
+test("session label errors preserve input and prevent duplicate writes", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await page.locator("[data-session-label]").click();
+  const input = page.locator("[data-label-form] [name=label]");
+  await input.fill("내 폰");
+  let release;
+  state.labelStatus = 503;
+  state.labelGate = new Promise((resolve) => { release = resolve; });
+  await input.press("Enter");
+  await expect(input).toBeDisabled();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  await expect(input).toBeVisible();
+  release();
+  await expect(page.locator("[data-label-form] [role=alert]")).toContainText("저장 결과");
+  await expect(input).toHaveValue("내 폰");
+  expect(state.calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
+  state.sessions = [];
+  state.labelStatus = 404;
+  await input.press("Enter");
+  await expect(page.locator("[data-label-form]")).toHaveCount(0);
+  await expect(page.locator(".session-list")).toContainText("활성 세션이 없습니다");
+});
+
+test("upcoming preview uses account time, marks quiet hours and opens the right schedule", async ({ page }) => {
+  const state = await mockApi(page);
+  const second = "12345678-1234-4567-890a-123456789222";
+  state.schedules = [{ id: previewSchedule, status: "confirmed", title: "밤에 하는 회의", start_at: "2030-06-01T14:10:00Z" }];
+  state.upcomingPayload = reminderPreview([{}, {
+    id: second, dispatch_id: second, quiet_hours_match: false, delivery_hint: "eligible", scheduled_at: "2030-06-02T00:00:00.000Z",
+  }]);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const upcoming = page.locator('[data-history-window="upcoming"]');
+  const content = page.locator("[data-history-results]");
+  await expect(page.locator("[data-session-label]")).toBeVisible();
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  await page.locator("[data-notification-prefs] [name=quiet_start]").fill("22:00");
+  await upcoming.click();
+  await expect(upcoming).toHaveAttribute("aria-pressed", "true");
+  await expect(content).toContainText("예정 알림 2건 · 방해 금지 1건");
+  await expect(content).toContainText("Asia/Seoul");
+  await expect(content.locator("li").first()).toContainText("방해 금지로 건너뛸 예정");
+  await expect(content.locator("li").first()).toContainText("오후 11:00");
+  await expect(content.locator("li").last()).toContainText("방해 금지 시간 외");
+  await expect(content.locator("li").last()).toContainText("Telegram · 현재 설정에서 발송 가능");
+  await expect(page.locator("[name=quiet_start]")).toHaveValue("22:00");
+  await noPageOverflow(page);
+  await content.locator("[data-detail-id]").first().click();
+  await expect(page.locator("dialog h2")).toHaveText("밤에 하는 회의");
+  const section = page.locator("[data-schedule-upcoming]");
+  await section.getByRole("button").click();
+  await expect(section).toContainText("확인할 수 없습니다");
+  await expect(section).not.toContainText("방해 금지로 건너뛸 예정");
+  state.upcomingPayload = reminderPreview([{}], { schedule_id: previewSchedule });
+  await section.getByRole("button").click();
+  await expect(section).toContainText("방해 금지로 건너뛸 예정");
+  const request = state.calls.filter((call) => call.path === "/v1/notify/notifications").at(-1);
+  expect(new URLSearchParams(request.query).get("schedule_id")).toBe(previewSchedule);
+  expect(state.calls.filter((call) => call.path.startsWith("/v1/notify") && call.method !== "GET")).toHaveLength(0);
+  await page.keyboard.press("Escape");
+  await noPageOverflow(page);
+});
+
+test("upcoming failure, old responses and a delayed preview cannot replace recent history", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  const upcoming = page.locator('[data-history-window="upcoming"]');
+  const content = page.locator("[data-history-results]");
+  await expect(content).toContainText("최근 알림 이력이 없습니다.");
+  state.upcomingPayload = { notifications: [] };
+  await upcoming.click();
+  await expect(content).toContainText("예정 알림을 확인할 수 없습니다");
+  state.upcomingPayload = reminderPreview([{}]);
+  let release;
+  state.upcomingGate = new Promise((resolve) => { release = resolve; });
+  await upcoming.click();
+  await expect(content.locator('[role="alert"]')).toHaveCount(0);
+  state.historyPayload = { notifications: [{ channel: "telegram", status: "sent", scheduled_at: "2030-05-31T09:00:00Z" }] };
+  await page.locator('[data-history-window="recent"]').click();
+  await expect(content).toContainText("발송 접수");
+  const response = page.waitForResponse((response) => response.url().includes("view=upcoming"));
+  release();
+  await response;
+  await expect(content).toContainText("발송 접수");
+  await expect(content).not.toContainText("건너뛸 예정");
+  state.upcomingStatus = 503;
+  await upcoming.click();
+  await expect(content).toContainText("예정 알림을 확인할 수 없습니다");
+  await expect(page.locator("[data-connect-telegram]")).toBeEnabled();
 });
 
 test("iCalendar export requests current bounded window and downloads calendar data", async ({ page }) => {
@@ -1571,4 +1847,267 @@ test("scoped history is on demand, rejects older and mixed results, retries and 
   release();
   await response;
   await expect(history).not.toContainText("발송 접수");
+});
+
+async function openAvailability(page, respond) {
+  const state = await mockApi(page);
+  const searches = [];
+  await page.route(apiOrigin + "/v1/core/schedules/availability?*", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const request = route.request();
+    expect(request.headers().authorization).toBe("Bearer test-access");
+    const query = Object.fromEntries(new URL(request.url()).searchParams);
+    query.duration_minutes = Number(query.duration_minutes);
+    searches.push(query);
+    await route.fulfill(await respond(query, searches.length));
+  });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const panel = page.locator(".availability");
+  await page.clock.fastForward(5000);
+  await panel.locator("summary").press("Enter");
+  const field = (name) => panel.locator("[name=" + name + "]");
+  const submit = panel.getByRole("button", { name: /조회|시도/ });
+  expect(searches).toHaveLength(0);
+  return { state, searches, panel, field, submit };
+}
+
+test("availability previews local gaps, protects a selected draft and waits for explicit save", async ({ page }, testInfo) => {
+  const { state, searches, panel, field, submit } = await openAvailability(page, (query) => ({
+    json: { ...query, slots: [
+      { start_at: "2030-06-04T01:30:00Z", end_at: "2030-06-04T02:15:00Z", available_until: "2030-06-04T03:00:00Z" },
+      { start_at: "2030-06-04T05:00:00Z", end_at: "2030-06-04T05:45:00Z", available_until: "2030-06-04T05:45:00Z" },
+    ] },
+  }));
+  await field("date").fill("2030-06-04");
+  await field("timezone").fill("Asia/Seoul");
+  await field("start_time").fill("10:00");
+  await field("end_time").fill("16:00");
+  await field("duration_minutes").fill("45");
+  await submit.click();
+  await expect(panel.getByRole("listitem")).toHaveCount(2);
+  expect(searches).toEqual([{ date: "2030-06-04", timezone: "Asia/Seoul", start_time: "10:00", end_time: "16:00", duration_minutes: 45 }]);
+  await expect(panel).toContainText("종료 후 45분 여유");
+  await noPageOverflow(page);
+  await panel.screenshot({ path: testInfo.outputPath("availability.png") });
+  await panel.getByRole("button", { name: "10:30 – 11:15 일정 초안 만들기" }).press("Enter");
+  const form = page.locator("[data-schedule-form]");
+  await expect(form.locator("[name=title]")).toBeFocused();
+  await expect(form.locator("[name=timezone]")).toHaveValue("Asia/Seoul");
+  await expect(form.locator("[name=start_at]")).toHaveValue("2030-06-04T10:30");
+  await expect(form.locator("[name=end_at]")).toHaveValue("2030-06-04T11:15");
+  expect(state.schedules).toHaveLength(0);
+  const dialog = page.waitForEvent("dialog").then((dialog) => dialog.dismiss());
+  await navigate(page, "schedules");
+  await dialog;
+  await expect(page).toHaveURL(/#create$/);
+  await form.locator("[name=title]").fill("회의");
+  await form.locator("button[type=submit]").click();
+  await expect.poll(() => state.schedules.length).toBe(1);
+  expect(state.schedules[0]).toMatchObject({ title: "회의", timezone: "Asia/Seoul", local_start_at: "2030-06-04T10:30:00", local_end_at: "2030-06-04T11:15:00" });
+});
+
+test("availability blocks bad input and incomplete results, explains errors and ignores stale searches", async ({ page }) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { searches, panel, field, submit } = await openAvailability(page, async (query, count) => {
+    if (count === 1) await gate;
+    if (count === 2) return { status: 422, json: { code: "availability_limit_exceeded", error: "too many" } };
+    if (count === 3) return { status: 422, json: { code: "nonexistent_local_time" } };
+    if (count === 4) return { status: 422, json: { code: "ambiguous_local_time" } };
+    if (count === 5) return { json: { ...query, slots: [{}] } };
+    return { json: { ...query, slots: [] } };
+  });
+  await field("timezone").fill("UTC");
+  await field("start_time").fill("20:00");
+  await submit.click();
+  await expect(field("end_time")).toBeFocused();
+  expect(searches).toHaveLength(0);
+  await field("start_time").fill("08:00");
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  await expect.poll(() => searches.length).toBe(1);
+  await field("duration_minutes").fill("30");
+  await submit.click();
+  await expect(panel).toContainText("1,000건");
+  release();
+  await expect(panel).toContainText("1,000건");
+  for (const message of ["존재하지 않는 시각", "두 번 나타나는 시각", "조회 조건과 맞지 않는 결과", "조건에 맞는 빈 시간이 없습니다"]) {
+    await submit.click();
+    await expect(panel).toContainText(message);
+    await expect(panel.getByRole("listitem")).toHaveCount(0);
+  }
+});
+
+test("availability keeps both DST folds during schedule creation", async ({ page }) => {
+  const { state, panel, field, submit } = await openAvailability(page, (query) => ({
+    json: { ...query, slots: [{
+      start_at: "2030-11-03T05:15:00Z", end_at: "2030-11-03T06:15:00Z", available_until: "2030-11-03T07:00:00Z",
+      start_fold: "earlier", end_fold: "later",
+    }] },
+  }));
+  await field("date").fill("2030-11-03");
+  await field("timezone").fill("America/New_York");
+  await field("start_time").fill("00:00");
+  await field("end_time").fill("04:00");
+  await submit.click();
+  await panel.getByRole("button", { name: /첫 번째.*두 번째/ }).click();
+  const form = page.locator("[data-schedule-form]");
+  await form.locator("[name=title]").fill("전환 시간");
+  await form.locator("button[type=submit]").click();
+  await expect.poll(() => state.schedules.length).toBe(1);
+  expect(state.schedules[0]).toMatchObject({
+    local_start_at: "2030-11-03T01:15:00", local_end_at: "2030-11-03T01:15:00",
+    timezone: "America/New_York", start_fold: "earlier", end_fold: "later",
+  });
+});
+
+test("availability discards a pending search on logout and isolates the next account", async ({ page }) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { field, submit, searches, panel } = await openAvailability(page, async (query) => {
+    await gate;
+    return { json: { ...query, slots: [] } };
+  });
+  await field("date").fill("2035-01-02");
+  await submit.click();
+  await expect.poll(() => searches.length).toBe(1);
+  const logout = page.locator("[data-logout]");
+  if (!(await logout.isVisible())) await page.locator("button[data-menu-toggle]").first().click();
+  await logout.click();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  await login(page, "next@example.test");
+  await navigate(page, "schedules");
+  await panel.locator("summary").click();
+  release();
+  await expect(submit).toBeEnabled();
+  await expect(field("date")).not.toHaveValue("2035-01-02");
+  await expect(panel.locator("[role=status]")).toBeEmpty();
+});
+
+function emptyWeek(query) {
+  return { ...query, days: Array.from({ length: 7 }, (_, index) => ({
+    date: new Date(Date.parse(query.from_date + "T00:00:00Z") + index * 86400000).toISOString().slice(0, 10),
+    confirmed_count: 0, tentative_count: 0, all_day_count: 0, busy_minutes: 0,
+    overlap_minutes: 0, conflicts: [], has_more_conflicts: false,
+  })) };
+}
+
+test("week review compares daily time, opens conflicts once and passes a selected date to availability", async ({ page }, testInfo) => {
+  const state = await mockApi(page);
+  const id = "d9177b32-a81b-4047-bacf-43b52eb82bd7";
+  const row = { id, title: "제품 기획 회의", start_at: "2030-06-02T00:00:00Z", end_at: "2030-06-02T01:30:00Z" };
+  state.schedules = [{ ...row, status: "confirmed" }];
+  state.weekReview = (query) => {
+    const json = emptyWeek(query);
+    for (const [i, minutes] of [165, 210, 0, 90, 270, 60, 120].entries()) {
+      Object.assign(json.days[i], { busy_minutes: minutes, confirmed_count: minutes ? 2 : 0 });
+    }
+    Object.assign(json.days[1], {
+      confirmed_count: 5, all_day_count: 1, tentative_count: 2, overlap_minutes: 60, has_more_conflicts: true,
+      conflicts: [
+        row, { ...row, id: id.slice(0, -1) + "8", title: "팀 주간 회의", start_at: "2030-06-02T00:30:00Z" },
+        { ...row, id: id.slice(0, -1) + "9", title: "배포 일정 <검토>", start_at: "2030-06-02T01:00:00Z", end_at: null },
+      ],
+    });
+    return { json };
+  };
+  await page.goto("/");
+  await login(page);
+  const panel = page.getByRole("region", { name: "7일 일정 요약" });
+  await expect(panel.locator("[data-date]")).toHaveCount(7);
+  const request = state.calls.find((call) => call.path.endsWith("/week-review"));
+  expect(request.headers.authorization).toBe("Bearer test-access");
+  const params = new URLSearchParams(request.query);
+  const timezone = params.get("timezone");
+  const selected = new Date(Date.parse(params.get("from_date")) + 86400000).toISOString().slice(0, 10);
+  await panel.locator("[data-date]").first().click();
+  await expect(panel.locator("[data-detail-id]")).toHaveCount(0);
+  await panel.locator("[data-date]").nth(1).press("Enter");
+  await expect(panel).toContainText("확정 5개 (종일 1개 포함) · 미정 2개");
+  await expect(panel).toContainText("겹친 일정 · 1시간");
+  await expect(panel).toContainText("배포 일정 <검토>");
+  await expect(panel).toContainText("시작이 빠른 3개");
+  await page.clock.fastForward(5000);
+  await noPageOverflow(page);
+  await panel.screenshot({ path: testInfo.outputPath("week.png"), animations: "disabled" });
+  await page.locator("[data-theme-toggle]").click();
+  await panel.screenshot({ path: testInfo.outputPath("week-dark.png"), animations: "disabled" });
+  const detail = panel.getByRole("button", { name: "제품 기획 회의 일정 상세" });
+  await detail.press("Enter");
+  await expect(page.locator("dialog h2")).toHaveText(row.title);
+  expect(state.calls.filter((call) => call.path.endsWith("/" + id))).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  await expect(detail).toBeFocused();
+  await panel.locator("[data-find-time]").click();
+  await expect(page.locator("[data-availability]")).toBeVisible();
+  await expect(page.locator("[data-availability] [name=date]")).toHaveValue(selected);
+  await expect(page.locator("[data-availability] [name=timezone]")).toHaveValue(timezone);
+  expect(state.calls.some((call) => call.path.endsWith("/availability"))).toBe(false);
+});
+
+test("week review errors, empty days and older pending windows leave upcoming schedules usable", async ({ page }) => {
+  const state = await mockApi(page);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const queries = [];
+  state.weekReview = async (query) => {
+    queries.push(query);
+    if (queries.length === 1) return { status: 422, json: { code: "week_review_limit_exceeded" } };
+    if (queries.length === 2) return { json: { ...query, days: [] } };
+    if (queries.length === 4) await gate;
+    return { json: emptyWeek(query) };
+  };
+  state.schedules = [{ id: "week", title: "다가오는 회의", start_at: "2030-06-03T00:00:00Z", status: "confirmed" }];
+  await page.goto("/");
+  await login(page);
+  const panel = page.locator(".week-review");
+  await expect(panel).toContainText("조회 한도");
+  await expect(page.locator(".schedule-list")).toContainText("다가오는 회의");
+  await panel.getByText("요약 다시 시도").click();
+  await expect(panel).toContainText("일정 정보를 확인할 수 없습니다");
+  await panel.getByText("요약 다시 시도").click();
+  await expect(panel).toContainText("확정·미정 일정이 없습니다");
+  await panel.getByText("다음 7일").click();
+  await expect(panel).toContainText("불러오는 중");
+  await expect.poll(() => queries.length).toBe(4);
+  await panel.getByRole("button", { name: "오늘", exact: true }).click();
+  await expect(panel.locator("[data-date]").first()).toHaveAttribute("data-date", queries[0].from_date);
+  release();
+  await panel.getByText("이전 7일").click();
+  await expect.poll(() => queries.length).toBe(6);
+  const delta = (index) => (Date.parse(queries[index].from_date) - Date.parse(queries[0].from_date)) / 86400000;
+  expect([delta(3), delta(4), delta(5)]).toEqual([7, 0, -7]);
+  await expect(panel.locator("[data-date]").first()).toHaveAttribute("data-date", queries[5].from_date);
+});
+
+test("week review does not reuse results or pending requests across accounts", async ({ page }) => {
+  const state = await mockApi(page);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  state.weekReview = async (query) => {
+    const json = emptyWeek(query);
+    if (++calls === 1) {
+      json.days[0].confirmed_count = 17;
+      await gate;
+    }
+    return { json };
+  };
+  await page.goto("/");
+  await login(page);
+  const panel = page.locator(".week-review");
+  await expect.poll(() => calls).toBe(1);
+  await expect(panel.getByRole("status")).toBeVisible();
+  const logout = page.locator("[data-logout]");
+  if (!(await logout.isVisible())) await page.locator("button[data-menu-toggle]").first().click();
+  await logout.click();
+  await expect(panel).toHaveCount(0);
+  await login(page, "another@example.test");
+  await expect(panel).toContainText("확정·미정 일정이 없습니다");
+  release();
+  await panel.locator("[data-date]").first().click();
+  await expect(panel).toContainText("확정 0개");
+  expect(calls).toBe(2);
 });
