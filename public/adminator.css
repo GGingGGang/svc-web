@@ -785,10 +785,35 @@ svg {
   }
 }
 
+.schedule-browser {
+  padding: 20px;
+}
+.schedule-browser .form-actions {
+  flex-wrap: wrap;
+}
+.calendar-files.form-actions {
+  margin: 0 0 16px;
+  padding: 0;
+  border-top: 0;
+}
+.calendar-files .field,
+.calendar-files input {
+  min-width: 0;
+  max-width: 100%;
+}
+.calendar-files input::file-selector-button {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--primary);
+  cursor: pointer;
+}
 [data-period-form] {
   flex-wrap: wrap;
   flex-direction: row;
   align-items: end;
+  margin-bottom: 14px;
 }
 [data-period-form] .field {
   flex: 1 1 150px;
@@ -808,8 +833,49 @@ dialog.form-card {
   max-height: 32vh;
   overflow-y: auto;
 }
+.notification-list .schedule-item,
+.session-list .schedule-item {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding-inline: 0;
+}
+.notification-list .schedule-item strong,
+.session-list .schedule-item strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-schedule-history] .schedule-item {
+  grid-template-columns: minmax(0, 1fr);
+}
 @media (max-width: 600px) {
-  [data-period-form] .field {
-    flex-basis: 100%;
+  .schedule-browser {
+    padding: 14px;
+  }
+  .calendar-files.form-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .calendar-navigation.form-actions,
+  [data-period-form].form-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .calendar-navigation.form-actions {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  [data-period-form] .field:has([name="q"]) {
+    grid-column: 1 / -1;
+  }
+  [data-period-form] .input[type="date"] {
+    min-width: 0;
+    padding-inline: 6px;
+  }
+  .session-list .schedule-item {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+}
+@media (max-width: 355px) {
+  [data-period-form] .field:has(input[type="date"]) {
+    grid-column: 1 / -1;
   }
 }
