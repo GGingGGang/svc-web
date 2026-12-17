@@ -683,7 +683,10 @@ function init() {
     importer: importPanel({
       schedules, auth, failure: icsImportFailure,
       active: (panel) => state.importer === panel && !application.hidden,
-      refresh: () => state.period ? loadPeriod() : loadSchedules(),
+      refresh: () => {
+        weekPanel?.reload();
+        return loadSchedules(false, { background: true });
+      },
     }),
     selectedScheduleIds: new Set(), bulkDeleteOperation: null, cloneKeys: new Map(),
     draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null,
@@ -1247,7 +1250,9 @@ function init() {
   let sessionRequest = 0;
   let channelRequest = 0;
   let historyRequest = 0;
+  let identity = 0;
   const clearPrivateState = () => {
+    identity++;
     sessionRequest++;
     channelRequest++;
     historyRequest++;
@@ -1275,12 +1280,14 @@ function init() {
     clearTimeout(toastTimer);
     toast.hidden = true;
     toast.textContent = "";
-    for (const form of document.querySelectorAll(".auth-form")) {
-      if (form instanceof HTMLFormElement) {
-        resetFormFields(form);
-        setBusy(form, false);
-      }
+    for (const form of anonymous.querySelectorAll("form")) {
+      resetFormFields(form);
+      setBusy(form, false);
     }
+    for (const details of anonymous.querySelectorAll("details")) details.open = false;
+    anonymous.querySelector("[data-deletion-result]").textContent = "";
+    registerForm.querySelectorAll("[data-error-for]").forEach((error) => registerError(error.dataset.errorFor, ""));
+    document.querySelector("[data-timezone]").value = getBrowserTimezone();
     view.replaceChildren();
   };
   const removeInaccessibleDetail = (id) => {
@@ -1474,25 +1481,34 @@ function init() {
       else if (hadFocus) dialog.querySelector("h2")?.focus();
     });
   };
-  const loadPeriod = async (append = false) => {
+  let periodRequest = 0;
+  let listRequest = 0;
+  // An import can finish on another screen. Refresh cached lists without
+  // replacing an unrelated form the user might be typing into.
+  const renderLists = (background) => {
+    if (!background || ["dashboard", "schedules"].includes(currentRoute())) render();
+  };
+  const loadPeriod = async (append = false, { background = false } = {}) => {
     const period = state.period;
     if (!period) return;
     const sessionVersion = auth.sessionVersion;
+    const request = ++periodRequest;
+    const current = () => request === periodRequest && auth.sessionVersion === sessionVersion && state.period === period && !application.hidden;
     state.periodLoading = true;
     state.periodError = "";
-    render();
+    renderLists(background);
     try {
       const result = await schedules.listPage({ from: zonedMidnight(period.from, displayTimezone).toISOString(), to: zonedMidnight(dateShift(period.to, 1), displayTimezone).toISOString(), timezone: displayTimezone, status: period.status, source: period.source, q: period.q, limit: 20, cursor: append ? state.nextCursor : undefined });
-      if (auth.sessionVersion !== sessionVersion || state.period !== period || application.hidden) return;
+      if (!current()) return;
       state.periodItems = append ? [...state.periodItems, ...result.schedules] : result.schedules;
       state.nextCursor = result.nextCursor;
     } catch (error) {
-      if (auth.sessionVersion !== sessionVersion || state.period !== period || application.hidden) return;
+      if (!current()) return;
       state.periodError = error.cause === "source_mismatch" ? error.message : scheduleFailure(error, "선택 기간의 일정을 불러오지 못했습니다.");
     } finally {
-      if (auth.sessionVersion !== sessionVersion || state.period !== period || application.hidden) return;
+      if (!current()) return;
       state.periodLoading = false;
-      render();
+      renderLists(background);
     }
   };
   const selectPeriod = (event) => {
@@ -1529,12 +1545,15 @@ function init() {
     state.selectedScheduleIds.clear();
     state.periodItems = []; state.nextCursor = null; state.calendarActive = true; loadPeriod();
   };
-  const loadSchedules = async (append = false) => {
+  const loadSchedules = async (append = false, { background = false } = {}) => {
     if (!append) finder?.reset();
     const sessionVersion = auth.sessionVersion;
+    const request = ++listRequest;
+    const current = () => request === listRequest && auth.sessionVersion === sessionVersion && !application.hidden;
+    const initialPeriodRequest = periodRequest;
     state.loading = true;
     state.error = "";
-    render();
+    renderLists(background);
     try {
       if (!state.listRange || !append) {
         const today = localDateKey(new Date(), displayTimezone);
@@ -1544,18 +1563,18 @@ function init() {
         if (!append) state.listNextCursor = null;
       }
       const result = await schedules.listPage({ ...state.listRange, timezone: displayTimezone, limit: 20, cursor: append ? state.listNextCursor : undefined });
-      if (auth.sessionVersion !== sessionVersion || application.hidden) return;
+      if (!current()) return;
       state.items = append ? [...state.items, ...result.schedules] : result.schedules;
       state.listNextCursor = result.nextCursor;
     } catch (error) {
-      if (auth.sessionVersion !== sessionVersion || application.hidden) return;
+      if (!current()) return;
       state.items = [];
       state.error = scheduleFailure(error, "일정을 불러오지 못했습니다.");
     } finally {
-      if (auth.sessionVersion !== sessionVersion || application.hidden) return;
+      if (!current()) return;
       state.loading = false;
-      render();
-      if (state.period) await loadPeriod();
+      if (state.period && initialPeriodRequest === periodRequest) await loadPeriod(false, { background });
+      else renderLists(background);
     }
   };
   const editSessionLabel = (event) => {
@@ -1810,17 +1829,23 @@ function init() {
       feedback("비밀번호를 변경했습니다. 보안을 위해 다시 로그인하세요.");
     } catch (error) { if (sessionVersion !== auth.sessionVersion || application.hidden) return; setBusy(form, false); notify(error.status === 401 ? "현재 비밀번호를 확인하세요." : error.status === 400 ? "새 비밀번호 정책을 확인하세요." : error.message, true); }
   };
+  let restoring = false;
   const openApp = async (restore = false) => {
     if (restore) {
+      const start = identity;
+      restoring = true;
       try {
-        await auth.refresh();
+        const pair = await auth.refresh();
+        if (!pair || !restoring || start !== identity) return;
       } catch (error) {
-        auth.clear();
-        anonymous.hidden = false;
-        application.hidden = true;
-        feedback(error.message, "error");
+        // AuthClient owns token invalidation. An earlier refresh must never
+        // clear a later login or reopen the app after a logout.
+        if (restoring && start === identity) feedback(error.message, "error");
         return;
+      } finally {
+        restoring = false;
       }
+      clearPrivateState();
     }
     anonymous.hidden = true;
     application.hidden = false;
@@ -2072,6 +2097,11 @@ function init() {
       event.preventDefault();
       const form = event.currentTarget;
       if (form.querySelector("button[type=submit]").disabled) return;
+      if (restoring) {
+        restoring = false;
+        auth.clear();
+      }
+      const start = identity;
       setBusy(form, true, "로그인 중…");
       try {
         await auth.login(Object.fromEntries(new FormData(form)));
@@ -2082,6 +2112,7 @@ function init() {
         if (version !== auth.sessionVersion || application.hidden) return;
         notify("로그인되었습니다.");
       } catch (error) {
+        if (start !== identity) return;
         setBusy(form, false);
         feedback(error.message, "error");
       }
@@ -2094,11 +2125,14 @@ function init() {
       if (registerForm.querySelector("button[type=submit]").disabled) return;
       const fields = validateRegistration();
       if (!fields) return;
+      const start = identity;
       setBusy(registerForm, true, "계정 만드는 중…");
       let registration;
       try {
         registration = await auth.register(fields);
+        if (start !== identity) return;
       } catch (error) {
+        if (start !== identity) return;
         setBusy(registerForm, false);
         const invalidField = error.status === 400 && ({
           "Invalid email": "email",
@@ -2127,6 +2161,7 @@ function init() {
       try {
         await auth.login({ email: fields.email, password: fields.password });
       } catch (error) {
+        if (start !== identity) return;
         setBusy(registerForm, false);
         setMode("login");
         document.querySelector("[data-login-form] [name=email]").value = fields.email;
@@ -2149,8 +2184,6 @@ function init() {
       closeMenu();
       anonymous.hidden = false;
       application.hidden = true;
-      registerForm.querySelectorAll("[data-error-for]").forEach((error) => registerError(error.dataset.errorFor, ""));
-      document.querySelector("[data-timezone]").value = getBrowserTimezone();
       setMode("login");
       try {
         await pending;
@@ -2207,27 +2240,39 @@ function init() {
   });
   document.querySelector("[data-deletion-status]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const form = event.currentTarget; const result = form.querySelector("[data-deletion-result]");
+    const start = identity;
+    const receipt = form.elements.receipt.value.trim();
     setBusy(form, true, "확인 중…");
-    try { const status = await auth.getDeletionStatus(form.elements.receipt.value.trim()); result.textContent = status.status === "completed" ? "계정 삭제가 완료되었습니다." : status.status === "deleting" ? "계정 삭제가 진행 중입니다." : "진행 상태를 확인할 수 없습니다."; }
-    catch (error) { result.textContent = error.message; }
-    finally { setBusy(form, false); }
+    try {
+      const status = await auth.getDeletionStatus(receipt);
+      if (start !== identity || form.elements.receipt.value.trim() !== receipt) return;
+      result.textContent = status.status === "completed" ? "계정 삭제가 완료되었습니다." : status.status === "deleting" ? "계정 삭제가 진행 중입니다." : "진행 상태를 확인할 수 없습니다.";
+    } catch (error) {
+      if (start === identity && form.elements.receipt.value.trim() === receipt) result.textContent = error.message;
+    } finally { if (start === identity) setBusy(form, false); }
   });
   document.querySelector("[data-delete-unverified]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const form = event.currentTarget;
     if (!form.elements.confirm.checked || !confirm("입력한 계정의 삭제를 요청할까요?")) return;
+    const start = identity;
     setBusy(form, true, "요청 중…");
     try {
       const result = await auth.deleteUnverifiedAccount({ email: form.elements.email.value.trim(), password: form.elements.password.value });
+      if (start !== identity) return;
       resetFormFields(form);
       if (result.deletion_receipt) { document.querySelector("[data-deletion-status] [name=receipt]").value = result.deletion_receipt; feedback("요청을 접수했습니다. 영수증으로 삭제 진행 상태를 확인하세요."); }
       else feedback("요청을 접수했습니다. 입력한 계정이 확인되면 안내를 받습니다.");
-    } catch (error) { feedback(error.message, "error"); }
-    finally { setBusy(form, false); }
+    } catch (error) { if (start === identity) feedback(error.message, "error"); }
+    finally { if (start === identity) setBusy(form, false); }
   });
   document.querySelector("[data-reset-request]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const form = event.currentTarget; setBusy(form, true, "요청 중…");
-    try { await auth.requestPasswordReset(form.elements.email.value.trim()); setBusy(form, false); feedback("요청을 접수했습니다. 해당 주소가 등록되어 있으면 안내 메일을 받습니다."); }
-    catch (error) { setBusy(form, false); feedback(error.message, "error"); }
+    const start = identity;
+    try {
+      await auth.requestPasswordReset(form.elements.email.value.trim());
+      if (start === identity) feedback("요청을 접수했습니다. 해당 주소가 등록되어 있으면 안내 메일을 받습니다.");
+    } catch (error) { if (start === identity) feedback(error.message, "error"); }
+    finally { if (start === identity) setBusy(form, false); }
   });
   const showResendForm = () => {
     setMode("login");
@@ -2240,15 +2285,17 @@ function init() {
   resendForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (resendForm.querySelector("button[type=submit]").disabled) return;
+    const start = identity;
     setBusy(resendForm, true, "요청 중…");
     try {
       await auth.requestEmailVerification(resendForm.elements.email.value.trim());
+      if (start !== identity) return;
       resendForm.reset();
       setMode("login");
       history.replaceState(null, "", "/");
       feedback("가입한 주소로 도착하는 새 인증 메일을 확인하세요.");
-    } catch (error) { feedback(error.message, "error"); }
-    finally { setBusy(resendForm, false); }
+    } catch (error) { if (start === identity) feedback(error.message, "error"); }
+    finally { if (start === identity) setBusy(resendForm, false); }
   });
   if (/^\/account\/resend-verification\/?$/.test(location.pathname)) {
     showResendForm();
@@ -2265,14 +2312,17 @@ function init() {
       subtitle.textContent = "인증 결과를 확인하고 있습니다.";
       loginForm.hidden = true;
       feedback("이메일을 인증하고 있어요.");
+      const start = identity;
       auth.confirmEmailVerification(token).then(
         () => {
+          if (start !== identity) return;
           heading.textContent = "이메일 인증 완료";
           subtitle.textContent = "이제 가입한 계정으로 로그인할 수 있어요.";
           loginForm.hidden = false;
           feedback("이메일 인증을 완료했습니다. 로그인하세요.");
         },
         (error) => {
+          if (start !== identity) return;
           if (error.status === 400 && action === "verify") showResendForm();
           else {
             heading.textContent = "이메일 인증을 완료하지 못했어요";
@@ -2288,17 +2338,19 @@ function init() {
       feedback("새 비밀번호를 입력하세요.");
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        const start = identity;
         setBusy(form, true, "변경 중…");
         try {
           await auth.resetPassword(token, form.elements.new_password.value);
+          if (start !== identity) return;
           auth.clear();
-          form.reset();
-          form.hidden = true;
+          clearPrivateState();
           setMode("login");
           feedback("비밀번호를 변경했습니다. 새 비밀번호로 로그인하세요.");
         } catch (error) {
+          if (start !== identity) return;
           feedback(error.status === 400 ? "재설정 링크가 만료되었거나 이미 사용되었습니다." : error.message, "error");
-        } finally { setBusy(form, false); }
+        } finally { if (start === identity) setBusy(form, false); }
       });
     } else {
       showResendForm();

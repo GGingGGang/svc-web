@@ -31,7 +31,10 @@ async function mockApi(page) {
       if (state.loginStatus === 200) state.account = body.email === "second@example.test" ? { id: "user-b", email: body.email, display_name: "User B", timezone: "UTC" } : { id: "test-user", email: body.email, display_name: "Test User", timezone: "Asia/Seoul" };
       return route.fulfill({ status: state.loginStatus, json: state.loginStatus === 200 ? tokens : { error: "invalid_credentials" } });
     }
-    if (url.pathname.endsWith("/refresh")) return route.fulfill({ status: state.refreshStatus, json: state.refreshStatus === 200 ? tokens : { error: "invalid_refresh_token" } });
+    if (url.pathname.endsWith("/refresh")) {
+      await state.refreshGate;
+      return route.fulfill({ status: state.refreshStatus, json: state.refreshStatus === 200 ? tokens : { error: "invalid_refresh_token" } });
+    }
     if (url.pathname.endsWith("/register")) return route.fulfill({ status: state.registerStatus, json: state.registerStatus === 201 ? { id: "test-user", verification_required: true } : state.registerStatus === 400 ? { statusCode: 400, error: "Bad Request", message: state.registerMessage } : { error: "email_already_registered" } });
     if (url.pathname === "/v1/auth/account" && method === "GET") return route.fulfill({ status: 200, json: state.account });
     if (url.pathname === "/v1/auth/account/planning" && ["GET", "PUT"].includes(method)) {
@@ -48,7 +51,10 @@ async function mockApi(page) {
       return route.fulfill({ json: { ...(state.planning || hours), timezone: state.account.timezone, version: state.planningVersion } });
     }
     if (url.pathname === "/v1/auth/account" && method === "DELETE") return route.fulfill({ status: 202, json: { deletion_receipt: "opaque-receipt" } });
-    if (url.pathname === "/v1/auth/account/deletion" && method === "GET") return route.fulfill({ status: request.headers()["x-deletion-receipt"] === "opaque-receipt" ? 200 : 404, json: { status: "deleting" } });
+    if (url.pathname === "/v1/auth/account/deletion" && method === "GET") {
+      await state.receiptGate;
+      return route.fulfill({ status: request.headers()["x-deletion-receipt"] === "opaque-receipt" ? 200 : 404, json: { status: "deleting" } });
+    }
     if (url.pathname === "/v1/auth/account/deletion/unverified" && method === "POST") return route.fulfill({ status: 202, json: { accepted: true, deletion_receipt: "opaque-receipt" } });
     if (url.pathname === "/v1/auth/email/verification/request" && method === "POST") return route.fulfill({ status: 202, json: {} });
     if (url.pathname === "/v1/auth/email/verification/confirm" && method === "POST") return route.fulfill({ status: 200, json: { verified: true } });
@@ -503,6 +509,118 @@ test("list retry and failed save preserve input, successful save renders escaped
   await page.screenshot({ path: testInfo.outputPath("schedules.png"), fullPage: true, animations: "disabled" });
 });
 
+async function logoutFromMenu(page) {
+  const menu = page.locator("button[data-menu-toggle]").first();
+  if (await menu.isVisible()) await menu.click();
+  await page.locator("[data-logout]").click();
+  await expect(page.locator("[data-authenticated]")).toBeHidden();
+}
+
+test("logout removes nested anonymous deletion fields, receipts and late lookup results", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  const panel = page.locator("[data-auth-anonymous] details");
+  await panel.locator("summary").click();
+  await panel.locator("[name=email]").fill("private@example.test");
+  await panel.locator("[name=password]").fill("not-for-the-next-account");
+  await panel.locator("[name=confirm]").check();
+  const receipt = page.locator("[data-deletion-status]");
+  await receipt.locator("[name=receipt]").fill("opaque-receipt");
+  await receipt.locator("button").click();
+  await expect(receipt.locator("[data-deletion-result]")).toContainText("진행 중");
+  let release;
+  state.receiptGate = new Promise(resolve => { release = resolve; });
+  await receipt.locator("button").click();
+  await expect.poll(() => state.calls.filter(call => call.path.endsWith("/account/deletion")).length).toBe(2);
+  await login(page);
+  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  await logoutFromMenu(page);
+  await expect(receipt.locator("[data-deletion-result]")).toBeEmpty();
+  const pending = page.waitForResponse(res => res.url().endsWith("/account/deletion"));
+  release();
+  await (await pending).finished();
+  await expect(panel).toHaveJSProperty("open", false);
+  await expect(panel.locator("[name=email]")).toHaveValue("");
+  await expect(panel.locator("[name=password]")).toHaveValue("");
+  await expect(panel.locator("[name=confirm]")).not.toBeChecked();
+  await expect(receipt.locator("[name=receipt]")).toHaveValue("");
+  await expect(receipt.locator("[data-deletion-result]")).toBeEmpty();
+  await expect(receipt.locator("button")).toBeEnabled();
+});
+
+test("account deletion presents the new receipt after clearing the old session", async ({ page }) => {
+  await mockApi(page);
+  await page.addInitScript(() => { window.confirm = () => true; });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "settings");
+  await expect(page.locator("[data-account-form] [name=display_name]")).toHaveValue("Test User");
+  const form = page.locator("[data-delete-account-form]");
+  await form.locator("[name=current_password]").fill("Test-password-123!");
+  await form.locator("[name=confirm]").check();
+  await form.locator("button").click();
+  const receipt = page.locator("[data-deletion-status]");
+  await expect(receipt.locator("[name=receipt]")).toHaveValue("opaque-receipt");
+  await receipt.locator("button").click();
+  await expect(receipt.locator("[data-deletion-result]")).toContainText("진행 중");
+});
+
+async function deferredRestore(page, status) {
+  const state = await mockApi(page);
+  await page.addInitScript(() => sessionStorage.setItem("svc-web.refresh-token", "previous-account"));
+  state.refreshStatus = status;
+  let release;
+  state.refreshGate = new Promise(resolve => { release = resolve; });
+  await page.goto("/");
+  await expect.poll(() => state.calls.some(call => call.path.endsWith("/refresh"))).toBe(true);
+  return async () => {
+    const response = page.waitForResponse(res => res.url().endsWith("/refresh"));
+    release();
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+}
+
+test("a normal restore opens the saved account", async ({ page }) => {
+  const release = await deferredRestore(page, 200);
+  await release();
+  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBe(tokens.refresh_token);
+});
+
+test("a failed restore cannot sign out a later account or erase its draft", async ({ page }) => {
+  const release = await deferredRestore(page, 401);
+  await login(page, "second@example.test");
+  await navigate(page, "create");
+  const title = page.locator("[data-schedule-form] [name=title]");
+  await title.fill("두 번째 계정의 초안");
+  await release();
+  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBe(tokens.refresh_token);
+  await expect(title).toHaveValue("두 번째 계정의 초안");
+});
+
+test("a successful restore cannot reopen the app after a later logout", async ({ page }) => {
+  const release = await deferredRestore(page, 200);
+  await login(page, "second@example.test");
+  await expect(page.locator("[data-authenticated]")).toBeVisible();
+  await logoutFromMenu(page);
+  await release();
+  await expect(page.locator("[data-authenticated]")).toBeHidden();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBeNull();
+});
+
+test("an expired restore keeps the email already being typed", async ({ page }) => {
+  const release = await deferredRestore(page, 401);
+  const email = page.locator("[data-login-form] [name=email]");
+  await email.fill("new@example.test");
+  await release();
+  await expect(email).toHaveValue("new@example.test");
+  await expect(page.locator("[data-auth-message]")).toContainText("로그인 정보가 만료");
+  expect(await page.evaluate(() => sessionStorage.getItem("svc-web.refresh-token"))).toBeNull();
+});
+
 test("a rejected refresh clears the private schedule view and prompts a clean sign-in", async ({ page }) => {
   const state = await mockApi(page);
   state.schedules = [{ id: "one", title: "첫 계정 전용", status: "confirmed", start_at: "2030-06-01T09:00:00Z" }];
@@ -804,28 +922,81 @@ test("iCalendar import ignores superseded uploads and closes without writing", a
   expect(state.calls.some(call => call.path.endsWith("/import/confirm"))).toBe(false);
 });
 
-test("iCalendar import cannot refresh a different account after a late confirmation", async ({ page }) => {
-  const state = await mockApi(page);
-  await page.goto("/");
-  await login(page);
-  await navigate(page, "schedules");
+async function holdImport(page, state) {
   let release;
   state.icsConfirmGate = new Promise(resolve => { release = resolve; });
   await page.locator("[data-ics-file]").setInputFiles({ name: "private.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") });
   await page.locator("[data-ics-confirm]").click();
   await expect.poll(() => state.calls.some(call => call.path.endsWith("/import/confirm"))).toBe(true);
-  const menu = page.locator("button[data-menu-toggle]").first();
-  if (await menu.isVisible()) await menu.click();
-  await page.locator("[data-logout]").click();
-  await expect(page.locator("[data-authenticated]")).toBeHidden();
+  return async () => {
+    const response = page.waitForResponse(res => res.url().endsWith("/import/confirm"));
+    release();
+    await (await response).finished();
+  };
+}
+
+const importedMeeting = { id: importFixture().events[0].item_id, title: "가져온 회의", source: "ics", status: "confirmed", start_at: "2030-06-02T09:00:00Z" };
+
+test("iCalendar import refreshes both the active filter and the default list after clearing it", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const form = page.locator("[data-period-form]");
+  await form.locator("[name=from]").fill("2030-06-02");
+  await form.locator("[name=to]").fill("2030-06-03");
+  await form.locator("[name=q]").fill("회의");
+  await form.getByLabel("일정 출처").selectOption("ics");
+  const picker = await page.locator("[data-ics-file]").elementHandle();
+  await form.locator("[type=submit]").click();
+  await expect(page.locator("[data-clear-period]")).toBeVisible();
+  await expect(page.locator("[data-ics-export]")).toBeEnabled();
+  expect(await picker.evaluate(input => input.isConnected)).toBe(true);
+  const finish = await holdImport(page, state);
+  state.schedules.push(importedMeeting, { ...importedMeeting, id: "other", title: "직접 입력", source: "manual" });
+  await finish();
+  const table = page.locator(".schedule-browser tbody");
+  await expect(table).toContainText(importedMeeting.title);
+  await expect(table).not.toContainText("직접 입력");
+  await expect(form.locator("[name=q]")).toHaveValue("회의");
+  await expect(form.getByLabel("일정 출처")).toHaveValue("ics");
+  await page.locator("[data-clear-period]").click();
+  await expect(table).toContainText(importedMeeting.title);
+  await expect(table).toContainText("직접 입력");
+});
+
+test("iCalendar import completed on the dashboard refreshes the list and week review", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const finish = await holdImport(page, state);
+  await navigate(page, "dashboard");
+  await expect(page.locator(".week-review [data-find-time]")).toBeVisible();
+  const weeks = () => state.calls.filter(call => call.path.endsWith("/week-review")).length;
+  const before = weeks();
+  state.schedules.push(importedMeeting);
+  await finish();
+  await expect(page.locator(".schedule-list")).toContainText(importedMeeting.title);
+  await expect.poll(weeks).toBe(before + 1);
+});
+
+test("iCalendar import cannot refresh a different account after a late confirmation", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const finish = await holdImport(page, state);
+  await logoutFromMenu(page);
   await login(page, "second@example.test");
   await navigate(page, "schedules");
   await expect(page.locator("[data-ics-file]")).toBeEnabled();
-  const response = page.waitForResponse(res => res.url().endsWith("/import/confirm"));
-  release();
-  await (await response).finished();
+  const lists = () => state.calls.filter(call => call.path === "/v1/core/schedules").length;
+  const before = lists();
+  await finish();
   await expect(page.locator("[data-view]")).not.toContainText("가져오기를 완료");
   await expect(page.locator("[data-ics-confirm]")).toHaveCount(0);
+  expect(lists()).toBe(before);
 });
 
 test("iCalendar import rejects incomplete responses and retries uncertain writes without changing the selection", async ({ page }) => {

@@ -70,10 +70,16 @@ export function importPanel({ schedules, auth, active, failure, refresh }) {
   const panel = {
     mount(file) {
       if (!file) return;
-      input = file;
       file.closest(".calendar-files").after(host);
-      file.disabled = saving || uncertain;
-      file.addEventListener("change", upload);
+      // A pending list request can re-render the form while the file picker
+      // is open. Keep the original input and its pending change event.
+      if (input) {
+        file.replaceWith(input);
+      } else {
+        input = file;
+        input.addEventListener("change", upload);
+      }
+      input.disabled = saving || uncertain;
     },
   };
 
@@ -220,7 +226,7 @@ export function importPanel({ schedules, auth, active, failure, refresh }) {
       }
       reset();
       host.append(message(`가져오기를 완료했습니다. 총 ${ids.length}건`));
-      if (host.isConnected) void refresh();
+      void refresh();
     };
     update();
   }
