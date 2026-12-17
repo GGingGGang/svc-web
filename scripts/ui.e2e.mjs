@@ -1389,6 +1389,10 @@ test("source filter keeps search and cursor, exports only period and source, the
   await expect(page.locator("[data-detail-id]")).toHaveCount(1);
   expect(params().has("cursor")).toBe(false);
   await expect(source).toHaveValue("ics");
+  const table = page.locator(".schedule-browser .table-wrap");
+  await expect(table.locator("tbody td:nth-child(3)")).toBeVisible();
+  await expect(table.locator(".badge")).toHaveText("확정");
+  expect(await table.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   state.legacyExport = true;
   const downloads = [];
   page.on("download", (file) => downloads.push(file));
