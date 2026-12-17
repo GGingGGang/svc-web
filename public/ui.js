@@ -9,6 +9,7 @@ import {
 } from "./app.js?v=dev";
 import { availabilityPanel, orderedFoldTimes } from "./availability.js?v=dev";
 import { weekReviewPanel } from "./week-review.js?v=dev";
+import { importPanel } from "./import-preview.js?v=dev";
 import { reschedulePanel } from "./reschedule.js?v=dev";
 
 const icon = (path) =>
@@ -643,7 +644,12 @@ function init() {
     items: [], loading: false, error: "", showPast: false, page: 0, listRange: null, listNextCursor: null,
     calendarMode: "week", calendarDate: new Date(), calendarActive: false,
     period: null, periodItems: [], periodLoading: false, periodError: "", nextCursor: null,
-    icsPreview: null, icsError: "", icsConfirmKey: null,
+    icsError: "",
+    importer: importPanel({
+      schedules, auth, failure: icsImportFailure,
+      active: (panel) => state.importer === panel && !application.hidden,
+      refresh: () => state.period ? loadPeriod() : loadSchedules(),
+    }),
     selectedScheduleIds: new Set(), bulkDeleteOperation: null, cloneKeys: new Map(),
     draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null,
     deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null,
@@ -865,10 +871,9 @@ function init() {
         finder.openDate(requestedDay.date, requestedDay.timezone);
         requestedDay = null;
       }
-      view.querySelector("section.card")?.insertAdjacentHTML("afterbegin", `<div class="form-actions calendar-files" aria-label="iCalendar 가져오기 및 내보내기"><label class="field"><span>iCalendar 파일 (.ics, 최대 1 MiB)</span><input type="file" accept=".ics,text/calendar" data-ics-file></label><button class="btn btn-secondary" type="button" data-ics-export ${state.period?.source && (state.periodLoading || state.periodError) ? "disabled" : ""}>iCalendar 내보내기</button><small>${state.period ? "조회 기간" : "오늘부터 90일"} · 출처 ${sourceLabels[state.period?.source] || "전체"} (검색어·상태 제외)</small></div>${state.icsError ? `<p class="alert error" role="alert">${escapeHtml(state.icsError)}</p>` : ""}${state.icsPreview ? `<fieldset class="card"><legend>가져올 일정 미리보기 (${state.icsPreview.events?.length || 0}개)</legend>${(state.icsPreview.events || []).map((item) => `<label class="field"><input type="checkbox" data-ics-item="${escapeHtml(item.item_id)}" checked> ${escapeHtml(item.title || "제목 없음")} · ${escapeHtml(item.start_at || item.start_date || "")} ${item.issues?.length ? `· ${escapeHtml(item.issues.join(", "))}` : ""}</label>`).join("")}<button class="btn btn-primary" type="button" data-ics-confirm>선택 항목 가져오기</button></fieldset>` : ""}`);
+      view.querySelector("section.card")?.insertAdjacentHTML("afterbegin", `<div class="form-actions calendar-files" aria-label="iCalendar 가져오기 및 내보내기"><label class="field"><span>iCalendar 파일 (.ics, 최대 1 MiB)</span><input type="file" accept=".ics,text/calendar" data-ics-file></label><button class="btn btn-secondary" type="button" data-ics-export ${state.period?.source && (state.periodLoading || state.periodError) ? "disabled" : ""}>iCalendar 내보내기</button><small>${state.period ? "조회 기간" : "오늘부터 90일"} · 출처 ${sourceLabels[state.period?.source] || "전체"} (검색어·상태 제외)</small></div>${state.icsError ? `<p class="alert error" role="alert">${escapeHtml(state.icsError)}</p>` : ""}`);
       view.querySelector("[data-ics-export]")?.addEventListener("click", exportICS);
-      view.querySelector("[data-ics-file]")?.addEventListener("change", previewICSImport);
-      view.querySelector("[data-ics-confirm]")?.addEventListener("click", confirmICSImport);
+      state.importer.mount(view.querySelector("[data-ics-file]"));
     }
     const currentForm = view.querySelector("[data-schedule-form]");
     if (currentForm && state.formRoute !== route) {
@@ -1824,42 +1829,6 @@ function init() {
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       state.icsError = "";
     } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = error.cause === "source_mismatch" ? error.message : scheduleFailure(error, "iCalendar 내보내기를 완료하지 못했습니다."); }
-    render();
-  };
-  const previewICSImport = async (event) => {
-    const file = event.currentTarget.files?.[0];
-    if (!file) return;
-    const sessionVersion = auth.sessionVersion;
-    state.icsError = "";
-    state.icsPreview = null;
-    if (file.size > 1024 * 1024) { state.icsError = "iCalendar 파일은 1 MiB 이하여야 합니다."; render(); return; }
-    try {
-      const result = await schedules.importPreview(file);
-      if (sessionVersion !== auth.sessionVersion || application.hidden) return;
-      if (typeof result?.preview_id !== "string" || !Array.isArray(result.events) || result.events.length > 100 || result.events.some((item) => typeof item?.item_id !== "string" || typeof item?.title !== "string")) throw new Error("Malformed iCalendar preview response.");
-      result.events.forEach((item) => { if (item.possible_duplicates?.length && !item.issues?.includes("possible_duplicate")) item.issues = [...(item.issues || []), "possible_duplicate"]; });
-      state.icsPreview = result;
-      state.icsError = result?.duplicate_file ? "이 파일은 이미 가져온 기록이 있어 중복 항목이 표시될 수 있습니다. 필요한 항목만 확인해 선택하세요." : "";
-      state.icsConfirmKey = null;
-    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = icsImportFailure(error, "iCalendar \uBBF8\uB9AC\uBCF4\uAE30\uB97C \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."); }
-    render();
-  };
-  const confirmICSImport = async () => {
-    if (!state.icsPreview) return;
-    const selected = [...view.querySelectorAll("[data-ics-item]:checked")].map((item) => item.dataset.icsItem).sort();
-    if (!selected.length) { state.icsError = "가져올 일정을 하나 이상 선택하세요."; render(); return; }
-    const fingerprint = `${state.icsPreview.preview_id}:${selected.join(",")}`;
-    if (state.icsConfirmKey?.fingerprint !== fingerprint) state.icsConfirmKey = { fingerprint, key: crypto.randomUUID() };
-    const sessionVersion = auth.sessionVersion;
-    try {
-      const result = await schedules.confirmImport(state.icsPreview.preview_id, selected, state.icsConfirmKey.key);
-      if (sessionVersion !== auth.sessionVersion || application.hidden) return;
-      if (!Array.isArray(result?.schedules) || result.schedules.length !== selected.length) throw new Error("Malformed iCalendar import response.");
-      state.icsPreview = null;
-      state.icsConfirmKey = null;
-      state.icsError = "가져오기를 완료했습니다.";
-      await loadSchedules();
-    } catch (error) { if (sessionVersion === auth.sessionVersion) state.icsError = icsImportFailure(error, "iCalendar \uC77C\uC815\uC744 \uAC00\uC838\uC624\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."); }
     render();
   };
   const previewRecurrence = async (event) => {

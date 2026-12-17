@@ -95,8 +95,17 @@ async function mockApi(page) {
       return route.fulfill({ status: state.extractStatus, json: state.extractStatus === 200 ? { candidates, truncated: state.extractTruncated } : { error: state.extractErrorCode } });
     }
     if (url.pathname === "/v1/core/schedules/recurrence/preview" && method === "POST") return route.fulfill({ status: 200, json: { occurrences: [{ index: 1, start_at: body.local_start_at, end_at: body.local_end_at }, { index: 2, start_at: "2030-06-16T09:00:00", end_at: "2030-06-16T10:00:00" }], skipped: [{ local_date: "2030-07-31", reason: "month_day_missing" }] } });
-    if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") return state.icsPreviewStatus === 201 ? route.fulfill({ status: 201, json: { preview_id: "preview-1", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true, events: [{ item_id: "event-1", title: "Imported", start_at: "2030-06-15T09:00:00Z", issues: [], possible_duplicates: ["existing-1"] }] } }) : route.fulfill({ status: state.icsPreviewStatus, json: { error: "preview_expired" } });
-    if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") return state.icsConfirmStatus === 201 ? route.fulfill({ status: 201, json: { schedules: [{ id: "imported-1", title: "Imported" }] } }) : route.fulfill({ status: state.icsConfirmStatus, json: { error: "invalid_import_item" } });
+    if (url.pathname === "/v1/core/schedules/import/preview" && method === "POST") {
+      const data = state.icsPreview ?? importFixture();
+      await state.icsPreviewGate;
+      return state.icsPreviewStatus === 201 ? route.fulfill({ status: 201, json: data })
+        : route.fulfill({ status: state.icsPreviewStatus, json: { error: "preview_expired" } });
+    }
+    if (url.pathname === "/v1/core/schedules/import/confirm" && method === "POST") {
+      await state.icsConfirmGate;
+      return state.icsConfirmStatus === 201 ? route.fulfill({ status: 201, json: state.icsResult ?? { schedules: body.item_ids.map(id => ({ id, title: "Imported" })) } })
+        : route.fulfill({ status: state.icsConfirmStatus, json: { error: "invalid_import_item" } });
+    }
     if (url.pathname === "/v1/core/schedules.ics" && method === "GET") {
       const source = url.searchParams.get("source");
       const marker = source && !state.legacyExport ? "X-PLANNED-SOURCE:" + source + "\r\n" : "";
@@ -674,6 +683,19 @@ test("possible duplicate AI candidate requires explicit confirmation", async ({ 
   expect(state.schedules).toHaveLength(1);
 });
 
+function importFixture() {
+  const item = { start_at: "2030-06-15T09:00:00Z", all_day: false, timezone: "Asia/Seoul", status: "confirmed", issues: null, possible_duplicates: false };
+  return {
+    preview_id: "3cb61cc5-fc3e-4eb4-b1ee-8da2ecf31799", expires_at: "2030-06-01T00:30:00Z", duplicate_file: true,
+    events: [
+      { ...item, item_id: "3cb61cc5-fc3e-4eb4-b1ee-8da2ecf31701", title: "Imported" },
+      { ...item, item_id: "3cb61cc5-fc3e-4eb4-b1ee-8da2ecf31702", title: "휴일", possible_duplicates: true, issues: [],
+        start_at: "2030-06-14T15:00:00Z", all_day: true, start_date: "2030-06-15", end_date: "2030-06-17" },
+      { ...item, item_id: "3cb61cc5-fc3e-4eb4-b1ee-8da2ecf31703", title: "<img src=x>", issues: ["missing_or_duplicate_dtstart", "unsupported_property:x-test"] },
+    ],
+  };
+}
+
 test("logout clears the previous account's iCalendar file, private titles and import choices", async ({ page }) => {
   const state = await mockApi(page);
   await page.goto("/");
@@ -701,15 +723,129 @@ test("iCalendar import previews before selected events are confirmed", async ({ 
   await navigate(page, "schedules");
   await page.locator("[data-ics-file]").setInputFiles({ name: "events.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\\r\\nEND:VCALENDAR\\r\\n") });
   await expect(page.locator("[data-ics-confirm]")).toBeVisible();
-  await expect(page.locator("[data-view]")).toContainText("이미 가져온 기록");
-  await expect(page.locator("[data-view]")).toContainText("possible_duplicate");
+  const panel = page.locator(".ics-preview");
+  await expect(panel).toContainText("이전에 읽은 파일");
+  await expect(panel).toContainText("종일 · 2030-06-15 ~ 2030-06-16");
+  await expect(panel).toContainText("중복 의심");
+  await expect(panel).toContainText("시작일이 없거나");
+  await expect(panel).toContainText("속성");
+  await expect(panel.locator("img")).toHaveCount(0);
+  const boxes = panel.getByRole("checkbox");
+  await expect(boxes.nth(0)).toBeChecked();
+  await expect(boxes.nth(1)).not.toBeChecked();
+  await expect(boxes.nth(2)).toBeDisabled();
+  await panel.getByText("선택 해제").click();
+  await expect(page.locator("[data-ics-confirm]")).toBeDisabled();
+  await panel.getByText("선택 가능 항목 전체").click();
+  await expect(panel).toContainText("선택 2건");
+  await panel.getByText("중복 의심 제외").click();
+  await expect(boxes.nth(1)).not.toBeChecked();
+  await boxes.nth(1).focus();
+  await page.keyboard.press("Space");
+  await boxes.nth(0).uncheck();
+  await page.locator("[data-refresh-list]").click();
+  await expect(boxes.nth(1)).toBeChecked();
+  await expect(boxes.nth(0)).not.toBeChecked();
+  await expect(panel).toContainText("선택 1건");
+  expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  await panel.screenshot({ path: test.info().outputPath("preview.png"), style: "[data-toast] {visibility: hidden}" });
+  expect(state.calls.some(call => call.path.endsWith("/import/confirm"))).toBe(false);
   const preview = state.calls.find((call) => call.path.endsWith("/import/preview"));
   expect(preview.method).toBe("POST");
   expect(preview.headers["content-type"]).toContain("multipart/form-data");
-  await page.locator("[data-ics-confirm]").click();
-  const confirm = state.calls.find((call) => call.path.endsWith("/import/confirm"));
-  expect(confirm.body).toEqual({ preview_id: "preview-1", item_ids: ["event-1"] });
+  let release;
+  state.icsConfirmGate = new Promise(resolve => { release = resolve; });
+  await page.locator("[data-ics-confirm]").evaluate(button => { button.click(); button.click(); });
+  await expect(page.locator("[data-ics-file]")).toBeDisabled();
+  await expect(page.locator("[data-ics-close]")).toBeDisabled();
+  release();
+  await expect(page.locator("[data-view]")).toContainText("가져오기를 완료");
+  const confirmations = state.calls.filter((call) => call.path.endsWith("/import/confirm"));
+  expect(confirmations).toHaveLength(1);
+  const [confirm] = confirmations;
+  expect(confirm.body).toEqual({ preview_id: importFixture().preview_id, item_ids: [importFixture().events[1].item_id] });
   expect(confirm.headers["idempotency-key"]).toBeTruthy();
+});
+
+test("iCalendar import ignores superseded uploads and closes without writing", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const input = page.locator("[data-ics-file]");
+  const upload = name => input.setInputFiles({ name, mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") });
+  let release;
+  state.icsPreviewGate = new Promise(resolve => { release = resolve; });
+  await upload("slow.ics");
+  await expect.poll(() => state.calls.some(call => call.path.endsWith("/import/preview"))).toBe(true);
+  state.icsPreviewGate = null;
+  state.icsPreview = importFixture();
+  state.icsPreview.events[0].title = "새 파일 일정";
+  await upload("new.ics");
+  const panel = page.locator(".ics-preview");
+  await expect(panel).toContainText("새 파일 일정");
+  const response = page.waitForResponse(res => res.url().endsWith("/import/preview"));
+  release();
+  await (await response).finished();
+  await expect(panel).toContainText("new.ics");
+  await panel.getByText("미리보기 닫기").click();
+  await expect(panel).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await upload("new.ics");
+  await expect(panel).toContainText("새 파일 일정");
+  expect(state.calls.some(call => call.path.endsWith("/import/confirm"))).toBe(false);
+});
+
+test("iCalendar import cannot refresh a different account after a late confirmation", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  let release;
+  state.icsConfirmGate = new Promise(resolve => { release = resolve; });
+  await page.locator("[data-ics-file]").setInputFiles({ name: "private.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") });
+  await page.locator("[data-ics-confirm]").click();
+  await expect.poll(() => state.calls.some(call => call.path.endsWith("/import/confirm"))).toBe(true);
+  const menu = page.locator("button[data-menu-toggle]").first();
+  if (await menu.isVisible()) await menu.click();
+  await page.locator("[data-logout]").click();
+  await expect(page.locator("[data-authenticated]")).toBeHidden();
+  await login(page, "second@example.test");
+  await navigate(page, "schedules");
+  await expect(page.locator("[data-ics-file]")).toBeEnabled();
+  const response = page.waitForResponse(res => res.url().endsWith("/import/confirm"));
+  release();
+  await (await response).finished();
+  await expect(page.locator("[data-view]")).not.toContainText("가져오기를 완료");
+  await expect(page.locator("[data-ics-confirm]")).toHaveCount(0);
+});
+
+test("iCalendar import rejects incomplete responses and retries uncertain writes without changing the selection", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const input = page.locator("[data-ics-file]");
+  const file = { name: "events.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") };
+  state.icsPreview = importFixture();
+  delete state.icsPreview.events[0].possible_duplicates;
+  await input.setInputFiles(file);
+  await expect(page.getByRole("alert")).toContainText("미리보기를 불러오지 못했습니다.");
+  await expect(page.locator("[data-ics-confirm]")).toHaveCount(0);
+  state.icsPreview = importFixture();
+  state.icsResult = { schedules: [{}] };
+  await input.setInputFiles(file);
+  await page.locator("[data-ics-confirm]").click();
+  await expect(page.getByRole("alert")).toContainText("저장 결과를 확인할 수 없습니다");
+  await expect(input).toBeDisabled();
+  await expect(page.locator("[data-ics-item]").first()).toBeDisabled();
+  state.icsResult = null;
+  await page.getByRole("button", { name: "같은 선택으로 다시 시도" }).click();
+  await expect(page.locator("[data-view]")).toContainText("가져오기를 완료");
+  const requests = state.calls.filter(call => call.path.endsWith("/import/confirm"));
+  expect(requests).toHaveLength(2);
+  expect(requests[1].headers["idempotency-key"]).toBe(requests[0].headers["idempotency-key"]);
+  await expect(input).toBeEnabled();
 });
 
 test("iCalendar import explains expired previews and keeps failed confirmation retryable", async ({ page }) => {
@@ -726,11 +862,15 @@ test("iCalendar import explains expired previews and keeps failed confirmation r
   await page.locator("[data-ics-file]").setInputFiles(file);
   await expect(page.locator("[data-ics-confirm]")).toBeVisible();
   state.icsConfirmStatus = 409;
+  await page.locator("[data-ics-item]").nth(1).check();
   await page.locator("[data-ics-confirm]").click();
   await expect(alert).toContainText("\uC120\uD0DD\uD55C \uC77C\uC815");
   await expect(page.locator("[data-ics-confirm]")).toBeVisible();
   await page.locator("[data-ics-confirm]").click();
+  await expect.poll(() => state.calls.filter(call => call.path.endsWith("/import/confirm")).length).toBe(2);
   const requests = state.calls.filter((call) => call.path.endsWith("/import/confirm"));
+  expect(requests[0].body.item_ids).toHaveLength(2);
+  expect(requests[1].body).toEqual(requests[0].body);
   expect(requests).toHaveLength(2);
   expect(requests[0].headers["idempotency-key"]).toBe(requests[1].headers["idempotency-key"]);
 });

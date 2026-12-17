@@ -809,6 +809,73 @@ svg {
   color: var(--primary);
   cursor: pointer;
 }
+.ics-preview {
+  min-width: 0;
+  margin: 0 0 18px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.ics-preview legend,
+.ics-preview [data-ics-count] {
+  font-weight: 700;
+}
+.ics-preview p {
+  margin: 8px 0 12px;
+}
+.ics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ics-list {
+  margin-top: 12px;
+  max-height: min(50vh, 430px);
+  overflow-y: auto;
+}
+.ics-list label {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding: 12px 4px;
+  cursor: pointer;
+}
+.ics-list input {
+  accent-color: var(--primary);
+  margin: 2px 0 0;
+  width: 18px;
+  height: 18px;
+}
+.ics-list label:has(:disabled) {
+  background: var(--bg-body);
+  cursor: default;
+}
+.ics-list small,
+.ics-list span span {
+  color: var(--t-muted);
+}
+.ics-list span span {
+  display: block;
+}
+.ics-list em:not(:empty) {
+  display: inline-block;
+  font-style: normal;
+  margin-top: 4px;
+  padding: 2px 6px;
+  border-left: 3px solid var(--warning);
+  background: var(--warning-soft);
+}
+@media (max-width: 520px) {
+  .ics-actions .btn {
+    flex: 1 1 100%;
+    min-height: 44px;
+    white-space: normal;
+  }
+}
 [data-period-form] {
   flex-wrap: wrap;
   flex-direction: row;
