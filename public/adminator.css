@@ -1086,7 +1086,7 @@ dialog.session-label-dialog {
   margin-inline: auto 4px;
   transform: rotate(45deg);
 }
-.availability[open] summary::after { transform: rotate(225deg); }
+.availability[open] > summary::after, .availability-day[open] > summary::after { transform: rotate(225deg); }
 .availability svg { color: var(--primary); }
 .availability summary span,
 .availability p,
@@ -1097,11 +1097,78 @@ dialog.session-label-dialog {
 .availability form {
   display: grid;
   align-items: end;
-  grid-template-columns: minmax(155px,1.4fr) minmax(130px,1.7fr) repeat(4, minmax(0, 1fr)) auto;
+  grid-template-columns: minmax(155px,1.4fr) minmax(130px,1.7fr) repeat(2, minmax(132px, 1fr)) repeat(2, minmax(0, 1fr)) auto;
   gap: 12px;
 }
 .availability :is(.field, input) { min-width: 0; }
 .availability :is(input, button) { min-height: 44px; }
+.availability input[type=time] { padding-inline: 8px; }
+.availability [role=status] { word-break: keep-all; }
+[data-theme="dark"] .availability :is(.btn-primary, .planning-days [aria-pressed="true"]) { color: var(--t-inverse); }
+.availability-mode {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.availability-mode legend {
+  float: left;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 0 12px 0 0;
+}
+.availability-mode label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  padding-inline: 14px;
+  cursor: pointer;
+}
+.availability-mode label:has(:checked) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 700;
+}
+.availability-mode input { accent-color: var(--primary); margin: 0; }
+.availability-week-filter {
+  background: var(--bg-muted);
+  border-radius: 10px;
+  margin-bottom: 16px;
+  padding: 12px;
+  font-size: 13px;
+}
+.availability-week-filter .planning-weekdays {
+  display: flex;
+  align-items: center;
+  gap: 8px 18px;
+  flex-wrap: wrap;
+  margin: 0;
+}
+.availability-week-filter .planning-days { flex: 1 1 340px; }
+.availability-week-filter .planning-shortcuts, .availability-week-filter p { margin: 0; }
+.availability-week-filter p { margin-top: 6px; word-break: keep-all; }
+.availability-day {
+  border-top: 1px solid var(--border);
+  padding-inline: 4px;
+}
+.availability-day summary { padding-block: 14px; }
+.availability-day summary span {
+  border-radius: 6px;
+  padding: 3px 9px;
+  background: var(--bg-muted);
+}
+.availability-day:has(ul) summary span {
+  color: var(--primary);
+  background: var(--primary-soft);
+  font-weight: 600;
+}
+.availability-day p { margin: 0 0 14px; }
 .availability [role=status] {
   color: var(--t-base);
   white-space: pre-line;
@@ -1216,7 +1283,10 @@ dialog.session-label-dialog {
   .availability { padding-inline: 14px; }
   .availability form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .availability form .field:nth-child(-n+2) { grid-column: 1 / -1; }
-  .availability summary span { display: none; }
+  .availability > summary span { display: none; }
+  .availability-week-filter { padding-inline: 8px; }
+  .availability-day summary { gap: 6px; font-size: 13px; }
+  .availability-day summary span { padding-inline: 6px; font-size: 12px; }
   .availability li button { width: 100%; }
 }
 

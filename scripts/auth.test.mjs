@@ -16,6 +16,26 @@ function tokenResponse(access = "access-1", refresh = "refresh-1") {
   return new Response(JSON.stringify({ access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 3600 }), { status: 200 });
 }
 
+test("parallel profile reads renew once, while a rejected password is never sent twice", async () => {
+  let renewals = 0;
+  let passwordAttempts = 0;
+  const auth = new AuthClient({ storage: storage(), fetchImpl: async (url, opts) => {
+    if (url.endsWith("/login")) return tokenResponse();
+    if (url.endsWith("/refresh")) { renewals++; return tokenResponse("access-2", "refresh-2"); }
+    if (url.endsWith("/password/change")) { passwordAttempts++; return Response.json({}, { status: 401 }); }
+    if (opts.headers.Authorization === "Bearer access-1") return Response.json({}, { status: 401 });
+    assert.equal(opts.headers.Authorization, "Bearer access-2");
+    return Response.json({ ok: true });
+  } });
+  await auth.login({ email: "user@example.test", password: "test" });
+  const results = await Promise.all([auth.getAccount(), auth.getPlanningDefaults(), auth.listSessions()]);
+  assert.ok(results.every((value) => value.ok));
+  assert.equal(renewals, 1);
+  await assert.rejects(auth.changePassword({ current_password: "wrong", new_password: "test" }), { status: 401 });
+  assert.equal(passwordAttempts, 1);
+  assert.equal(renewals, 1);
+});
+
 test("auth client uses the configured API origin", () => {
   const config = readConfig({ authBasePath: "https://api.ggang.cloud/v1/auth/" });
   assert.equal(authUrl(config, "/login"), "https://api.ggang.cloud/v1/auth/login");

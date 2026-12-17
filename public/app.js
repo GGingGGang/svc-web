@@ -49,10 +49,12 @@ export class AuthClient {
     config,
     storage = globalThis.sessionStorage,
     fetchImpl = globalThis.fetch?.bind(globalThis),
+    onSessionExpired,
   } = {}) {
     this.config = config ?? readConfig();
     this.storage = storage;
     this.fetchImpl = fetchImpl;
+    this.onSessionExpired = onSessionExpired;
     this.sessionVersion = 0;
   }
 
@@ -119,19 +121,28 @@ export class AuthClient {
 
   async sessionRequest(path, method = "GET", body, extraHeaders = {}) {
     const accessToken = this.getAccessToken();
+    const version = this.sessionVersion;
     if (!accessToken) throw new Error("로그인이 필요합니다.");
+    const send = (token) => this.fetchImpl(authUrl(this.config, path), {
+      method,
+      signal: AbortSignal.timeout(15000),
+      headers: { Accept: "application/json", Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}), ...extraHeaders },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
     let response;
     try {
-      response = await this.fetchImpl(authUrl(this.config, path), {
-        method,
-        signal: AbortSignal.timeout(15000),
-        headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}`, ...(body ? { "Content-Type": "application/json" } : {}), ...extraHeaders },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-      });
+      response = await send(accessToken);
+      // Password checks can also return 401. Only automatically repeat reads.
+      if (method === "GET" && response.status === 401 && this.sessionVersion === version && this.hasSession()) {
+        if (this.getAccessToken() === accessToken) await this.refresh();
+        const renewed = this.getAccessToken();
+        if (renewed && this.sessionVersion === version) response = await send(renewed);
+      }
     } catch {
       throw new Error("세션 요청 결과를 확인할 수 없습니다. 연결을 확인하고 다시 시도하세요.");
     }
     const payload = await safeJson(response);
+    if (this.sessionVersion !== version) throw new Error("로그인한 계정이 변경되었습니다.");
     if (!response.ok) {
       const error = new Error(`세션 요청을 완료하지 못했습니다. (HTTP ${response.status})`);
       error.status = response.status;
@@ -164,12 +175,14 @@ export class AuthClient {
     return this.sessionRequest("/account/planning");
   }
 
-  savePlanningDefaults({ start_time, end_time, duration_minutes, weekdays, buffer_minutes }) {
-    return this.sessionRequest("/account/planning", "PUT", { start_time, end_time, duration_minutes, weekdays, buffer_minutes });
+  savePlanningDefaults({ start_time, end_time, duration_minutes, weekdays, buffer_minutes }, version) {
+    return this.sessionRequest("/account/planning", "PUT", {
+      start_time, end_time, duration_minutes, weekdays, buffer_minutes, if_version: version,
+    });
   }
 
-  resetPlanningDefaults() {
-    return this.sessionRequest("/account/planning", "PUT", { reset: true });
+  resetPlanningDefaults(version) {
+    return this.sessionRequest("/account/planning", "PUT", { reset: true, if_version: version });
   }
 
   updateAccount(fields) {
@@ -221,6 +234,7 @@ export class AuthClient {
       .catch((error) => {
         if (this.sessionVersion !== sessionVersion || this.storage?.getItem(refreshTokenKey) !== refreshToken) throw error;
         this.clear();
+        this.onSessionExpired?.();
         throw error.status === 401 ? error : new Error("로그인 갱신 결과를 확인할 수 없습니다. 다시 로그인하세요.");
       });
     const tracked = pending.finally(() => {
@@ -320,11 +334,20 @@ export class ScheduleClient {
     return this.request(`/week-review?${query}`, { signal });
   }
 
-  availability({ date, timezone, start_time, end_time, duration_minutes, moving_id, moving_revision, buffer_minutes }, signal) {
+  availability({ date, timezone, start_time, end_time, duration_minutes, moving_id, moving_revision, buffer_minutes, weekdays }, signal) {
     const query = new URLSearchParams({ date, timezone, start_time, end_time, duration_minutes });
     if (buffer_minutes !== undefined) {
       if (!Number.isInteger(buffer_minutes) || buffer_minutes < 0 || buffer_minutes > 120) throw new Error("Invalid schedule buffer");
       query.set("buffer_minutes", buffer_minutes);
+    }
+    if (weekdays !== undefined) {
+      if (moving_id !== undefined || moving_revision !== undefined || !Array.isArray(weekdays)
+          || !weekdays.length || weekdays.length > 7 || !weekdays.every((day, index) =>
+            Number.isInteger(day) && day > (weekdays[index - 1] ?? 0) && day <= 7)) {
+        throw new Error("Invalid availability weekdays");
+      }
+      query.set("weekdays", weekdays.join(","));
+      return this.request(`/availability/week?${query}`, { signal });
     }
     if (moving_id !== undefined || moving_revision !== undefined) {
       if (!moving_id || !Number.isSafeInteger(moving_revision) || moving_revision < 1) throw new Error("Invalid moving schedule");

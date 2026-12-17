@@ -38,8 +38,14 @@ async function mockApi(page) {
       if (state.planningGate) await state.planningGate;
       if (state.planningStatus) return route.fulfill({ status: state.planningStatus, json: { error: "unavailable" } });
       const hours = { start_time: "09:00", end_time: "18:00", duration_minutes: 60 };
-      if (method === "PUT") state.planning = body.reset ? hours : body;
-      return route.fulfill({ json: { ...(state.planning || hours), timezone: state.account.timezone } });
+      if (method === "PUT") {
+        const { if_version, ...fields } = body;
+        if (state.planningVersion && state.planningVersion !== if_version)
+          return route.fulfill({ status: 412, json: { error: "planning_changed" } });
+        state.planning = fields.reset ? hours : fields;
+        if (state.planningVersion) state.planningVersion = "c".repeat(64);
+      }
+      return route.fulfill({ json: { ...(state.planning || hours), timezone: state.account.timezone, version: state.planningVersion } });
     }
     if (url.pathname === "/v1/auth/account" && method === "DELETE") return route.fulfill({ status: 202, json: { deletion_receipt: "opaque-receipt" } });
     if (url.pathname === "/v1/auth/account/deletion" && method === "GET") return route.fulfill({ status: request.headers()["x-deletion-receipt"] === "opaque-receipt" ? 200 : 404, json: { status: "deleting" } });
@@ -480,6 +486,27 @@ test("list retry and failed save preserve input, successful save renders escaped
   await page.screenshot({ path: testInfo.outputPath("schedules.png"), fullPage: true, animations: "disabled" });
 });
 
+test("a rejected refresh clears the private schedule view and prompts a clean sign-in", async ({ page }) => {
+  const state = await mockApi(page);
+  state.schedules = [{ id: "one", title: "첫 계정 전용", status: "confirmed", start_at: "2030-06-01T09:00:00Z" }];
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await expect(page.locator("[data-view]")).toContainText("첫 계정 전용");
+  state.listStatus = state.refreshStatus = 401;
+  await page.locator("[data-refresh-list]").click();
+  await expect(page.locator("[data-authenticated]")).toBeHidden();
+  await expect(page.locator("[data-view]")).toBeEmpty();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  await expect(page.locator("[data-login-form] [name=password]")).toHaveValue("");
+  await expect(page.locator("body")).toContainText("로그인 정보가 만료되었습니다");
+  state.listStatus = state.refreshStatus = 200;
+  state.schedules = [];
+  await login(page, "someoneelse@example.test");
+  await navigate(page, "schedules");
+  await expect(page.locator("[data-view]")).not.toContainText("첫 계정 전용");
+});
+
 test("expired schedule access is distinct from an empty list", async ({ page }) => {
   const state = await mockApi(page);
   state.listStatus = 401;
@@ -647,6 +674,26 @@ test("possible duplicate AI candidate requires explicit confirmation", async ({ 
   expect(state.schedules).toHaveLength(1);
 });
 
+test("logout clears the previous account's iCalendar file, private titles and import choices", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.locator("[data-ics-file]").setInputFiles({ name: "private.ics", mimeType: "text/calendar", buffer: Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") });
+  await expect(page.locator("[data-ics-confirm]")).toBeVisible();
+  await expect(page.locator("[data-view]")).toContainText("Imported");
+  const menu = page.locator("button[data-menu-toggle]").first();
+  if (await menu.isVisible()) await menu.click();
+  await page.locator("[data-logout]").click();
+  await expect(page.locator("[data-authenticated]")).toBeHidden();
+  await login(page, "second@example.test");
+  await navigate(page, "schedules");
+  await expect(page.locator("[data-ics-file]")).toBeVisible();
+  expect(await page.locator("[data-ics-confirm]").count()).toBe(0);
+  await expect(page.locator("[data-view]")).not.toContainText("Imported");
+  expect(state.calls.filter((call) => call.path.endsWith("/import/confirm"))).toHaveLength(0);
+});
+
 test("iCalendar import previews before selected events are confirmed", async ({ page }) => {
   const state = await mockApi(page);
   await page.goto("/");
@@ -773,6 +820,47 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await expect(input("duration_minutes")).toHaveValue("60");
   await expect(input("start_time")).toHaveValue("09:00");
   expect(state.schedules).toHaveLength(0);
+});
+
+test("planning protects drafts and resets against changes on another device", async ({ page }) => {
+  const state = await mockApi(page);
+  state.planningVersion = "a".repeat(64);
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  const panel = page.locator(".availability");
+  await panel.locator("summary").first().click();
+  await panel.locator("[data-plan-toggle]").click();
+  await expect(panel.locator("[data-plan-summary]")).toContainText("60분");
+  const duration = panel.locator("[name=duration_minutes]");
+  const feedback = panel.locator("[data-plan-feedback]");
+  const writes = () => state.calls.filter((c) => c.path.endsWith("/account/planning") && c.method === "PUT");
+  await panel.locator("[name=start_time]").fill("10:00");
+  await duration.fill("40");
+  await panel.locator('[data-days="6,7"]').click();
+  state.planningVersion = "b".repeat(64);
+  state.planning = { start_time: "11:30", end_time: "13:00", duration_minutes: 45, weekdays: [2] };
+  await panel.locator("[data-plan-save]").click();
+  await expect(feedback).toContainText("다른 곳에서 기본 시간이 변경");
+  expect(writes()[0].body.if_version).toBe("a".repeat(64));
+  await expect(panel.locator("[data-plan-save]")).toBeDisabled();
+  await expect(panel.locator("[data-plan-reset]")).toBeDisabled();
+  await panel.locator("[data-plan-apply]").click();
+  await expect(panel.locator("[data-plan-summary]")).toContainText("11:30 – 13:00");
+  await expect(duration).toHaveValue("40");
+  await expect(panel.locator('.planning-days [aria-pressed="true"]')).toHaveCount(2);
+  expect(writes()).toHaveLength(1);
+  await panel.locator("[data-plan-save]").click();
+  await expect(feedback).toContainText("계정에 저장");
+  expect(writes()[1].body.if_version).toBe("b".repeat(64));
+  expect(state.planning.weekdays).toEqual([6, 7]);
+  state.planningVersion = "d".repeat(64);
+  page.once("dialog", (dialog) => dialog.accept());
+  await panel.locator("[data-plan-reset]").click();
+  await expect(feedback).toContainText("저장하지 않았습니다");
+  expect(writes()[2].body).toEqual({ reset: true, if_version: "c".repeat(64) });
+  await expect(duration).toHaveValue("40");
+  await noPageOverflow(page);
 });
 
 test("a slow or unavailable planning profile cannot overwrite edited search fields", async ({ page }) => {
@@ -1983,6 +2071,118 @@ test("scoped history is on demand, rejects older and mixed results, retries and 
   release();
   await response;
   await expect(history).not.toContainText("발송 접수");
+});
+
+async function openWeeklyAvailability(page, respond) {
+  const state = await mockApi(page);
+  state.planning = { weekdays: [1, 5, 7], start_time: "09:00", end_time: "17:00", duration_minutes: 45, buffer_minutes: 15 };
+  const searches = [];
+  await page.route(apiOrigin + "/v1/core/schedules/availability/week?*", async (route) => {
+    const request = route.request();
+    if (request.method() !== "GET") return route.fallback();
+    expect(request.headers().authorization).toBe("Bearer test-access");
+    const query = Object.fromEntries(new URL(request.url()).searchParams);
+    query.weekdays = query.weekdays.split(",").map(Number);
+    query.duration_minutes = Number(query.duration_minutes);
+    if (query.buffer_minutes !== undefined) query.buffer_minutes = Number(query.buffer_minutes);
+    searches.push(query);
+    await route.fulfill({ json: await respond(query, searches.length) });
+  });
+  await page.goto("/");
+  await login(page);
+  await navigate(page, "schedules");
+  await page.clock.fastForward(5000);
+  const panel = page.locator(".availability");
+  await panel.locator(":scope > summary").click();
+  await expect(panel.locator("[data-plan-summary]")).toContainText("월·금·일");
+  const daily = panel.getByRole("radio", { name: "하루" });
+  await expect(daily).toBeChecked();
+  const weekly = panel.getByRole("radio", { name: "7일" });
+  await daily.press("ArrowRight");
+  await expect(weekly).toBeChecked();
+  await expect(panel.locator(".planning-weekdays")).toBeVisible();
+  const field = (name) => panel.locator("[name=" + name + "]");
+  return { state, searches, panel, daily, weekly, field, submit: panel.locator("[data-availability] [type=submit]") };
+}
+
+test("weekly availability uses preferred days across year-end and opens an exact local draft", async ({ page }, testInfo) => {
+  const { state, searches, panel, field, submit } = await openWeeklyAvailability(page, (query) => ({
+    ...query, days: [
+      { date: "2032-12-31", slots: [] },
+      { date: "2033-01-02", slots: [{ start_at: "2033-01-01T20:00:00Z", end_at: "2033-01-01T20:45:00Z", available_until: "2033-01-01T21:00:00Z" }] },
+      { date: "2033-01-03", slots: [{ start_at: "2033-01-02T21:00:00Z", end_at: "2033-01-02T21:45:00Z", available_until: "2033-01-03T00:00:00Z" }] },
+    ],
+  }));
+  await field("date").fill("2032-12-31");
+  await field("timezone").fill("Pacific/Auckland");
+  await submit.click();
+  const rows = panel.locator(".availability-day");
+  await expect(rows).toHaveCount(3);
+  expect(searches).toEqual([{
+    date: "2032-12-31", timezone: "Pacific/Auckland", start_time: "09:00", end_time: "17:00",
+    duration_minutes: 45, buffer_minutes: 15, weekdays: [1, 5, 7],
+  }]);
+  await expect(rows.first()).toContainText("빈 시간 없음");
+  await expect(rows.nth(1).getByRole("button")).toBeVisible();
+  await expect(rows.last().locator("button")).toBeHidden();
+  await rows.last().locator("summary").press("Enter");
+  await expect(rows.last().locator("button")).toBeVisible();
+  await noPageOverflow(page);
+  await panel.screenshot({ path: testInfo.outputPath("weekly.png"), animations: "disabled" });
+  await page.locator("[data-theme-toggle]").first().click();
+  await panel.screenshot({ path: testInfo.outputPath("weekly-dark.png"), animations: "disabled" });
+  await rows.last().getByRole("button", { name: /2033-01-03/ }).press("Enter");
+  const form = page.locator("[data-schedule-form]");
+  await expect(form.locator("[name=start_at]")).toHaveValue("2033-01-03T10:00");
+  await expect(form.locator("[name=end_at]")).toHaveValue("2033-01-03T10:45");
+  await expect(form.locator("[name=timezone]")).toHaveValue("Pacific/Auckland");
+  expect(state.schedules).toHaveLength(0);
+  expect(state.calls.some((call) => call.path.endsWith("/planning") && call.method === "PUT")).toBe(false);
+});
+
+test("weekly availability handles DST per date, blocks incomplete replies and clears stale weekday results", async ({ page }) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { searches, panel, field, submit, daily } = await openWeeklyAvailability(page, async (query, count) => {
+    if (count === 1) return { ...query, days: [{ date: "2030-03-09", slots: [] }] };
+    if (count === 2) await gate;
+    return { ...query, days: [
+      { date: "2030-03-09", slots: [{ start_at: "2030-03-09T07:30:00Z", end_at: "2030-03-09T08:15:00Z", available_until: "2030-03-09T10:00:00Z" }] },
+      { date: "2030-03-10", slots: [], error: "nonexistent_local_time" },
+    ] };
+  });
+  await field("date").fill("2030-03-09");
+  await field("timezone").fill("America/New_York");
+  await field("start_time").fill("02:30");
+  await field("buffer_minutes").fill("0");
+  await panel.getByRole("button", { name: "주말" }).click();
+  await panel.getByRole("button", { name: "토요일" }).click();
+  await panel.getByRole("button", { name: "일요일" }).click();
+  await submit.click();
+  await expect(panel.getByRole("status")).toContainText("요일을 하나 이상");
+  expect(searches).toHaveLength(0);
+  await panel.getByRole("button", { name: "주말" }).click();
+  await submit.click();
+  await expect(panel.getByRole("status")).toContainText("조회 조건과 맞지 않는 결과");
+  await expect(panel.locator(".availability-day")).toHaveCount(0);
+  await submit.click();
+  await expect.poll(() => searches.length).toBe(2);
+  await panel.getByRole("button", { name: "평일" }).click();
+  await expect(submit).toBeEnabled();
+  release();
+  await expect(panel.getByRole("status")).toBeEmpty();
+  await panel.getByRole("button", { name: "주말" }).click();
+  await submit.click();
+  const rows = panel.locator(".availability-day");
+  await expect(rows).toHaveCount(2);
+  expect(searches.at(-1).weekdays).toEqual([6, 7]);
+  expect(searches.at(-1).buffer_minutes).toBeUndefined();
+  await rows.last().locator("summary").click();
+  await expect(rows.last()).toContainText("존재하지 않는 시각");
+  await expect(rows.first().locator("button")).toBeVisible();
+  await daily.check();
+  await expect(rows).toHaveCount(0);
+  await expect(panel.locator(".planning-weekdays")).toBeHidden();
 });
 
 async function openAvailability(page, respond) {

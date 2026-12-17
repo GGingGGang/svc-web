@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ScheduleClient } from "../public/app.js";
-import { checkedSlots, initialWindow, orderedFoldTimes, validHours } from "../public/availability.js";
+import { checkedSlots, checkedWeekSlots, initialWindow, orderedFoldTimes, validHours } from "../public/availability.js";
 
 const query = {
   date: "2030-06-04", timezone: "Asia/Seoul", start_time: "09:00", end_time: "18:00", duration_minutes: 45,
@@ -93,4 +93,63 @@ test("availability rejects missing or swapped folds and respects real elapsed ti
   assert.deepEqual(checkedSlots({ ...spring, slots }, spring)[0].draft, {
     timezone: spring.timezone, start_at: "2030-03-10T01:30", end_at: "2030-03-10T03:15",
   });
+});
+
+test("weekly availability sends ordered ISO weekdays and never combines the move filter", async () => {
+  const calls = [];
+  const schedules = new ScheduleClient({
+    authClient: { getAccessToken: () => "session" },
+    fetchImpl: async (url, options) => {
+      calls.push(new URL(url));
+      assert.equal(options.headers.Authorization, "Bearer session");
+      return Response.json({});
+    },
+  });
+  await schedules.availability({ ...query, weekdays: [1, 6, 7], buffer_minutes: 15 });
+  assert.equal(calls[0].pathname, "/v1/core/schedules/availability/week");
+  assert.deepEqual(Object.fromEntries(calls[0].searchParams), { ...query, weekdays: "1,6,7", duration_minutes: "45", buffer_minutes: "15" });
+  for (const weekdays of [null, [], [0], [8], [2, 1], [1, 1], ["1"], "1,2"]) {
+    assert.throws(() => schedules.availability({ ...query, weekdays }));
+  }
+  assert.throws(() => schedules.availability({ ...query, weekdays: [1], moving_id: "a", moving_revision: 2 }));
+  assert.equal(calls.length, 1);
+});
+
+test("weekly availability orders selected dates across year-end in the search timezone", () => {
+  const filters = { ...query, date: "2027-12-31", timezone: "Pacific/Auckland", weekdays: [1, 5, 7], buffer_minutes: 15 };
+  const days = [
+    { date: "2027-12-31", slots: [] },
+    { date: "2028-01-02", slots: [] },
+    { date: "2028-01-03", slots: [{
+      start_at: "2028-01-02T20:00:00Z", end_at: "2028-01-02T20:45:00Z", available_until: "2028-01-02T21:00:00Z",
+    }] },
+  ];
+  const verify = (overrides) => checkedWeekSlots({ ...filters, days, ...overrides }, filters);
+  const week = verify({});
+  assert.deepEqual(week.map((day) => day.date), days.map((day) => day.date));
+  assert.deepEqual(week[2].slots[0].draft, { timezone: "Pacific/Auckland", start_at: "2028-01-03T09:00", end_at: "2028-01-03T09:45" });
+  for (const change of [
+    { slots: [] }, { moving_id: "other" }, { buffer_minutes: undefined }, { buffer_minutes: 5 }, { timezone: "UTC" },
+    { duration_minutes: 30 }, { weekdays: [1, 5] }, { weekdays: [5, 7, 1] }, { weekdays: [1, 5, 5] },
+    { days: undefined }, { days: days.slice(1) }, { days: [...days].reverse() }, { days: [...days, days[2]] },
+    { days: [days[0], days[0], days[2]] }, { days: [days[0], days[1], { ...days[2], error: "nonexistent_local_time" }] },
+    { days: [{ ...days[0], error: "no_schedule" }, ...days.slice(1)] },
+    { days: [{ ...days[0], slots: days[2].slots }, ...days.slice(1)] },
+  ]) assert.throws(() => verify(change), { cause: "invalid_slots" });
+});
+
+test("weekly availability keeps valid dates beside DST errors and checks ambiguous slots", () => {
+  const filters = { ...query, date: "2030-11-02", timezone: "America/New_York", weekdays: [6, 7], start_time: "01:15", end_time: "03:00" };
+  const days = [{ date: "2030-11-02", slots: [] }, { date: "2030-11-03", slots: [], error: "ambiguous_local_time" }];
+  assert.deepEqual(checkedWeekSlots({ ...filters, days }, filters), days);
+  days[1] = { date: "2030-11-03", slots: [{
+    start_at: "2030-11-03T05:30:00Z", end_at: "2030-11-03T06:15:00Z", available_until: "2030-11-03T07:00:00Z",
+    start_fold: "earlier", end_fold: "later",
+  }] };
+  filters.start_time = "00:30";
+  const slot = checkedWeekSlots({ ...filters, days }, filters)[1].slots[0];
+  assert.equal(slot.draft.start_fold, "earlier");
+  assert.equal(slot.draft.end_fold, "later");
+  delete days[1].slots[0].start_fold;
+  assert.throws(() => checkedWeekSlots({ ...filters, days }, filters), { cause: "invalid_slots" });
 });

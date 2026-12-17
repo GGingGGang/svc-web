@@ -621,7 +621,15 @@ function init() {
   const legacyAction = actionParams.has("reset") ? "reset" : actionParams.has("verify") ? "verify" : "";
   if (mailLink || legacyAction) history.replaceState(null, "", "/");
   const config = readConfig();
-  const auth = new AuthClient({ config });
+  const auth = new AuthClient({ config, onSessionExpired: () => {
+    if (application.hidden) return;
+    clearPrivateState();
+    closeMenu();
+    application.hidden = true;
+    anonymous.hidden = false;
+    setMode("login");
+    feedback("로그인 정보가 만료되었습니다. 다시 로그인하세요.", "error");
+  } });
   const schedules = new ScheduleClient({ config, authClient: auth });
   const notifications = new NotifyClient({ authClient: auth, basePath: config.notifyBasePath ?? "/api/notify" });
   const anonymous = document.querySelector("[data-auth-anonymous]");
@@ -629,8 +637,29 @@ function init() {
   const serviceStatus = document.querySelector("[data-service-status]");
   const view = document.querySelector("[data-view]");
   const toast = document.querySelector("[data-toast]");
-  const state = { items: [], loading: false, error: "", showPast: false, page: 0, listRange: null, listNextCursor: null, calendarMode: "week", calendarDate: new Date(), calendarActive: false, period: null, periodItems: [], periodLoading: false, periodError: "", icsPreview: null, icsError: "", icsConfirmKey: null, selectedScheduleIds: new Set(), bulkDeleteOperation: null, cloneKeys: new Map(), draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null, deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null, formDirty: false, formBaseline: "", formRoute: "", lastHash: location.hash, sessions: [], sessionsLoading: false, sessionsError: "", account: null,
-    channels: [], channelsLoading: false, channelsError: "", notifyCapabilities: null, reminderAvailabilityLoading: false, reminderAvailabilityAt: 0, reminderAvailabilityError: "", telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(), notificationPrefs: null, notificationHistory: [], notificationHistoryWindow: "recent", upcoming: null, notificationHistoryLoading: false, notificationHistoryError: "", extract: { text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false, candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0 } };
+  // Rebuild the complete private state on each identity change. No file
+  // preview, selection, cursor or mutation key belongs to a later login.
+  const newPrivateState = () => ({
+    items: [], loading: false, error: "", showPast: false, page: 0, listRange: null, listNextCursor: null,
+    calendarMode: "week", calendarDate: new Date(), calendarActive: false,
+    period: null, periodItems: [], periodLoading: false, periodError: "", nextCursor: null,
+    icsPreview: null, icsError: "", icsConfirmKey: null,
+    selectedScheduleIds: new Set(), bulkDeleteOperation: null, cloneKeys: new Map(),
+    draft: {}, editDraft: {}, editingId: null, editKey: null, editKeyAt: 0, editFingerprint: null,
+    deleteKeys: new Map(), createKey: null, createKeyAt: 0, createFingerprint: null,
+    formDirty: false, formBaseline: "", formRoute: "", lastHash: location.hash,
+    sessions: [], sessionsLoading: false, sessionsError: "", account: null,
+    channels: [], channelsLoading: false, channelsError: "", notifyCapabilities: null,
+    reminderAvailabilityLoading: false, reminderAvailabilityAt: 0, reminderAvailabilityError: "",
+    telegramVerificationUrl: "", telegramVerificationExpiresAt: "", testNotificationKeys: new Map(),
+    notificationPrefs: null, notificationHistory: [], notificationHistoryWindow: "recent",
+    upcoming: null, notificationHistoryLoading: false, notificationHistoryError: "",
+    extract: {
+      text: "", now: localDateTime(new Date()), timezone: getBrowserTimezone(), key: "", keyUnavailable: false,
+      candidates: [], error: "", busy: false, saving: false, extracted: false, truncated: false, generation: 0,
+    },
+  });
+  const state = newPrivateState();
   const titles = {
     extract: ["AI", "일정 추출"],
     settings: ["ACCOUNT", "설정"],
@@ -1179,6 +1208,10 @@ function init() {
   let channelRequest = 0;
   let historyRequest = 0;
   const clearPrivateState = () => {
+    sessionRequest++;
+    channelRequest++;
+    historyRequest++;
+    detailRequest++;
     quietEditor?.invalidate();
     quietEditor = null;
     moveOperations.clear();
@@ -1188,51 +1221,26 @@ function init() {
     finder?.reset();
     finder = null;
     openingSlot = false;
-    state.formDirty = false;
-    state.formRoute = "";
     detailDialog?.close();
-    state.items = [];
-    state.account = null;
     labelDialog?.close();
-    sessionRequest++;
-    channelRequest++;
-    historyRequest++;
-    state.sessions = [];
-    state.sessionsLoading = state.channelsLoading = state.notificationHistoryLoading = false;
-    state.sessionsError = state.channelsError = state.notificationHistoryError = "";
-    state.telegramVerificationUrl = state.telegramVerificationExpiresAt = "";
-    state.testNotificationKeys.clear();
-    state.notificationPrefs = state.upcoming = null;
-    state.notificationHistory = [];
-    state.notificationHistoryWindow = "recent";
-    state.channels = [];
-    state.notifyCapabilities = null;
-    state.reminderAvailabilityLoading = false;
-    state.reminderAvailabilityAt = 0;
-    state.reminderAvailabilityError = "";
     reminderAvailabilityPromise = null;
     displayTimezone = getBrowserTimezone();
-    state.period = null;
-    state.periodLoading = false;
-    state.periodError = "";
-    state.selectedScheduleIds.clear();
-    state.periodItems = [];
-    state.draft = {};
-    state.createKey = null;
-    state.createKeyAt = 0;
-    state.createFingerprint = null;
-    state.editDraft = {};
-    state.editingId = null;
-    state.editKey = null;
-    state.editFingerprint = null;
-    state.deleteKeys.clear();
     extractController?.abort();
+    extractController = null;
     state.extract.generation++;
     state.extract.key = "";
     state.extract.candidates = [];
     state.extract.text = "";
-    state.extract.error = "";
-    state.error = "";
+    Object.assign(state, newPrivateState());
+    clearTimeout(toastTimer);
+    toast.hidden = true;
+    toast.textContent = "";
+    for (const form of document.querySelectorAll(".auth-form")) {
+      if (form instanceof HTMLFormElement) {
+        resetFormFields(form);
+        setBusy(form, false);
+      }
+    }
     view.replaceChildren();
   };
   const removeInaccessibleDetail = (id) => {
@@ -1784,7 +1792,9 @@ function init() {
     application.hidden = false;
     closeMenu();
     if (!location.hash) location.hash = "#dashboard";
+    const version = auth.sessionVersion;
     await loadSchedules();
+    if (version !== auth.sessionVersion || application.hidden) return;
     if (currentRoute() === "settings") { await Promise.all([loadSessions(), loadAccount(), loadNotifications()]); }
   };
   const editSchedule = (event) => {
@@ -2069,7 +2079,9 @@ function init() {
         await auth.login(Object.fromEntries(new FormData(form)));
         setBusy(form, false);
         clearPrivateState();
+        const version = auth.sessionVersion;
         await openApp();
+        if (version !== auth.sessionVersion || application.hidden) return;
         notify("로그인되었습니다.");
       } catch (error) {
         setBusy(form, false);
@@ -2125,31 +2137,28 @@ function init() {
       }
       setBusy(registerForm, false);
       clearPrivateState();
+      const version = auth.sessionVersion;
       await openApp();
+      if (version !== auth.sessionVersion || application.hidden) return;
       notify("계정을 만들고 로그인했습니다.");
     });
   document
     .querySelector("[data-logout]")
     .addEventListener("click", async () => {
       const pending = auth.logout();
+      const version = auth.sessionVersion;
       clearPrivateState();
       closeMenu();
       anonymous.hidden = false;
       application.hidden = true;
-      document.querySelectorAll(".auth-form").forEach((form) => {
-        if (form instanceof HTMLFormElement) {
-          resetFormFields(form);
-          setBusy(form, false);
-        }
-      });
       registerForm.querySelectorAll("[data-error-for]").forEach((error) => registerError(error.dataset.errorFor, ""));
       document.querySelector("[data-timezone]").value = getBrowserTimezone();
       setMode("login");
       try {
         await pending;
-        notify("로그아웃되었습니다.");
+        if (version === auth.sessionVersion && application.hidden) notify("로그아웃되었습니다.");
       } catch {
-        notify("이 탭의 로그인 정보는 삭제했습니다. 서버 로그아웃 결과를 확인할 수 없습니다.", true);
+        if (version === auth.sessionVersion && application.hidden) notify("이 탭의 로그인 정보는 삭제했습니다. 서버 로그아웃 결과를 확인할 수 없습니다.", true);
       }
     });
   window.addEventListener("hashchange", () => {
