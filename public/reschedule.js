@@ -65,8 +65,10 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
       <label class="field">이동 날짜<input class="input" type="date" name="date" min="1000-01-01" max="9999-12-31" required></label>
       <label class="field">조회 시작<input class="input" type="time" name="start_time" value="09:00" required></label>
       <label class="field">조회 종료<input class="input" type="time" name="end_time" value="18:00" required></label>
+      <label class="field">일정 간격 (분)<input class="input" type="number" name="buffer_minutes" value="0" min="0" max="120" required aria-describedby="move-gap"></label>
       <button type="submit" class="btn btn-secondary">빈 시간 조회</button>
     </form>
+    <p class="muted" id="move-gap">다른 시간 지정 일정 앞뒤로 비워 둘 시간입니다. 0~120분까지 정할 수 있습니다.</p>
     <p role="status"></p>
     <div data-move-options></div>
     <div data-move-review hidden>
@@ -117,7 +119,7 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
     selected = slot;
     const [before, after] = review.querySelectorAll("dd");
     before.textContent = describe(item);
-    after.textContent = describe(slot);
+    after.textContent = describe(slot) + (slot.buffer_minutes ? " · 간격 " + slot.buffer_minutes + "분" : "");
     choices.hidden = true;
     review.hidden = false;
     form.hidden = cancel.hidden = uncertain;
@@ -154,6 +156,7 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
       if (!current() || touched || !validHours(defaults)) return;
       form.elements.start_time.value = defaults.start_time;
       form.elements.end_time.value = defaults.end_time;
+      form.elements.buffer_minutes.value = defaults.buffer_minutes ?? 0;
     } catch { /* Keep editable local hours when the account service is unavailable. */ }
   });
   form.addEventListener("input", () => {
@@ -166,6 +169,8 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
     touched = true;
     clear();
     const query = { ...Object.fromEntries(new FormData(form)), ...fixed };
+    if (form.elements.buffer_minutes.valueAsNumber === 0) delete query.buffer_minutes;
+    else query.buffer_minutes = form.elements.buffer_minutes.valueAsNumber;
     if (query.start_time >= query.end_time) {
       form.elements.end_time.setCustomValidity("같은 날의 시작보다 늦은 시각을 입력하세요.");
       form.elements.end_time.reportValidity();
@@ -186,7 +191,7 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
         option.className = "btn btn-secondary";
         option.textContent = range(slot.start_at, slot.end_at);
         option.addEventListener("click", () => {
-          preview(slot);
+          preview({ ...slot, buffer_minutes: query.buffer_minutes ?? 0 });
           save.focus();
         });
         choices.append(option);
@@ -236,7 +241,8 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
       return;
     }
     const operation = operations.get(id) ?? { key: crypto.randomUUID(), revision, slot: selected, at: Date.now() };
-    if (operation.revision !== revision || operation.slot.start_at !== selected.start_at || Date.now() - operation.at >= 86400000) {
+    if (operation.revision !== revision || operation.slot.start_at !== selected.start_at ||
+        operation.slot.buffer_minutes !== selected.buffer_minutes || Date.now() - operation.at >= 86400000) {
       return requireRefresh("이동 요청을 다시 사용할 수 없습니다. 최신 일정을 확인하세요.");
     }
     operations.set(id, operation);
@@ -246,7 +252,7 @@ export function reschedulePanel({ item, schedules, auth, operations, isCurrent, 
     status.textContent = "일정을 옮기고 있습니다.";
     let updated;
     try {
-      updated = await schedules.reschedule(id, operation.slot.start_at, revision, operation.key);
+      updated = await schedules.reschedule(id, operation.slot.start_at, revision, operation.key, operation.slot.buffer_minutes);
       if (!current()) return;
       if (!savedMove(updated, item, operation.slot)) throw new Error("Unconfirmed move");
       operations.delete(id);

@@ -57,4 +57,12 @@ test("reschedule sends a versioned availability filter then only UTC start, prec
   assert.throws(() => schedules.reschedule(item.id, start, 17, ""));
   assert.throws(() => schedules.availability({ ...query, moving_revision: undefined }));
   assert.equal(calls.length, 2);
+  for (const gap of [-1, 2.5, 121, "30", null]) {
+    assert.throws(() => schedules.availability({ ...query, buffer_minutes: gap }));
+    assert.throws(() => schedules.reschedule(item.id, start, 17, "key", gap));
+  }
+  await schedules.availability({ ...query, buffer_minutes: 120 });
+  assert.equal(calls[2].url.searchParams.get("buffer_minutes"), "120");
+  await schedules.reschedule(item.id, start, 17, "other-key", 120);
+  assert.deepEqual(JSON.parse(calls[3].body), { start_at: start, buffer_minutes: 120 });
 });

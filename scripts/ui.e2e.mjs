@@ -735,10 +735,17 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await expect(days.first()).toBeFocused();
   expect(writes()).toHaveLength(0);
   await panel.locator('[data-days="1,2,3,4,5"]').click();
+  for (const invalid of ["", "-1", "121", "0.5"]) {
+    await input("buffer_minutes").fill(invalid);
+    await panel.locator("[data-plan-save]").click();
+    await expect(panel.locator("[data-plan-feedback]")).toContainText("일정 간격은");
+    expect(writes()).toHaveLength(0);
+  }
+  await input("buffer_minutes").fill("15");
   await panel.locator("[data-plan-save]").click();
   await expect(panel.locator("[data-plan-feedback]")).toContainText("계정에 저장");
   expect(writes().map((c) => c.body)).toEqual([{ start_time: "10:30", end_time: "11:00", duration_minutes: 25,
-    weekdays: [1, 2, 3, 4, 5] }]);
+    weekdays: [1, 2, 3, 4, 5], buffer_minutes: 15 }]);
   expect(writes()[0].headers.authorization).toBe("Bearer test-access");
   await expect(input("date")).toHaveValue("2031-05-12");
   await expect(input("timezone")).toHaveValue("Europe/London");
@@ -748,7 +755,8 @@ test("planning defaults follow the account while chosen date and time zone stay 
   await panel.locator("summary").click();
   await expect(input("duration_minutes")).toHaveValue("25");
   await panel.locator("[data-plan-toggle]").click();
-  await expect(panel.locator("[data-plan-summary]")).toHaveText("평일 · 10:30 – 11:00 · 25분");
+  await expect(panel.locator("[data-plan-summary]")).toHaveText("평일 · 10:30 – 11:00 · 25분 · 간격 15분");
+  await expect(input("buffer_minutes")).toHaveValue("15");
   await expect(days.last()).toHaveAttribute("aria-pressed", "false");
   page.once("dialog", (dialog) => dialog.dismiss());
   await panel.locator("[data-plan-reset]").click();
@@ -759,7 +767,9 @@ test("planning defaults follow the account while chosen date and time zone stay 
   expect(writes()[1].body).toEqual({ reset: true });
   await expect(panel.locator('.planning-days [aria-pressed="true"]')).toHaveCount(7);
   await expect(input("duration_minutes")).toHaveValue("25");
+  await expect(input("buffer_minutes")).toHaveValue("15");
   await panel.locator("[data-plan-apply]").click();
+  await expect(input("buffer_minutes")).toHaveValue("0");
   await expect(input("duration_minutes")).toHaveValue("60");
   await expect(input("start_time")).toHaveValue("09:00");
   expect(state.schedules).toHaveLength(0);
@@ -1984,6 +1994,7 @@ async function openAvailability(page, respond) {
     expect(request.headers().authorization).toBe("Bearer test-access");
     const query = Object.fromEntries(new URL(request.url()).searchParams);
     query.duration_minutes = Number(query.duration_minutes);
+    if (query.buffer_minutes !== undefined) query.buffer_minutes = Number(query.buffer_minutes);
     searches.push(query);
     await route.fulfill(await respond(query, searches.length));
   });
@@ -1998,6 +2009,32 @@ async function openAvailability(page, respond) {
   expect(searches).toHaveLength(0);
   return { state, searches, panel, field, submit };
 }
+
+test("availability rejects an omitted gap on older servers and clears buffered suggestions on edit", async ({ page }) => {
+  const { searches, panel, field, submit } = await openAvailability(page, (query, count) => ({
+    json: { ...query, buffer_minutes: count === 1 ? undefined : query.buffer_minutes, slots: [
+      { start_at: "2030-06-04T01:30:00Z", end_at: "2030-06-04T02:30:00Z", available_until: "2030-06-04T03:00:00Z" },
+    ] },
+  }));
+  await field("date").fill("2030-06-04");
+  await field("timezone").fill("Asia/Seoul");
+  await field("start_time").fill("10:00");
+  await field("end_time").fill("16:00");
+  await field("buffer_minutes").fill("121");
+  await submit.click();
+  expect(searches).toHaveLength(0);
+  await field("buffer_minutes").fill("15");
+  await submit.click();
+  await expect(panel).toContainText("조회 조건과 맞지 않는 결과");
+  await expect(panel.getByRole("listitem")).toHaveCount(0);
+  await submit.click();
+  await expect(panel.getByRole("listitem")).toHaveCount(1);
+  expect(searches.map((q) => q.buffer_minutes)).toEqual([15, 15]);
+  await expect(panel.locator("[role=status]")).toContainText("간격 15분");
+  await field("buffer_minutes").fill("0");
+  await expect(panel.getByRole("listitem")).toHaveCount(0);
+  await noPageOverflow(page);
+});
 
 test("availability previews local gaps, protects a selected draft and waits for explicit save", async ({ page }, testInfo) => {
   const { state, searches, panel, field, submit } = await openAvailability(page, (query) => ({
@@ -2238,14 +2275,14 @@ test("week review does not reuse results or pending requests across accounts", a
   expect(calls).toBe(2);
 });
 
-async function openMove(page, overrides = {}) {
+async function openMove(page, overrides = {}, planning = {}) {
   const state = await mockApi(page);
   const item = {
     id: previewSchedule, revision: 4, title: "주간 보고", status: "confirmed", timezone: "Asia/Seoul",
     start_at: "2030-06-04T01:00:00Z", end_at: "2030-06-04T01:45:00Z", ...overrides,
   };
   state.schedules = [item];
-  state.planning = { start_time: "10:00", end_time: "17:00", duration_minutes: 60 };
+  state.planning = { start_time: "10:00", end_time: "17:00", duration_minutes: 60, ...planning };
   state.upcomingPayload = reminderPreview([{}], { schedule_id: item.id });
   const attempts = [];
   const queries = [];
@@ -2254,6 +2291,7 @@ async function openMove(page, overrides = {}) {
     const query = Object.fromEntries(new URL(route.request().url()).searchParams);
     query.duration_minutes = Number(query.duration_minutes);
     query.moving_revision = Number(query.moving_revision);
+    if (query.buffer_minutes !== undefined) query.buffer_minutes = Number(query.buffer_minutes);
     queries.push(query);
     if (state.searchGate) await state.searchGate;
     const slot = (hour) => {
@@ -2336,6 +2374,35 @@ test("reschedule preserves duration and reminders, confirms once and refreshes p
   await expect(page.locator("[data-clone-schedule]")).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-detail-id]")).toBeVisible();
+});
+
+test("reschedule uses the chosen gap again when retrying after a lost response", async ({ page }) => {
+  const { panel, choice, queries, search, confirm, state, attempts } = await openMove(page, {}, { buffer_minutes: 20 });
+  const gap = panel.locator("[name=buffer_minutes]");
+  await expect(gap).toHaveValue("20");
+  await search.click();
+  await choice.click();
+  await expect(panel.locator("[data-move-review]")).toContainText("간격 20분");
+  await gap.fill("25");
+  await expect(confirm).toBeHidden();
+  await search.click();
+  await choice.click();
+  expect(queries.map((query) => query.buffer_minutes)).toEqual([20, 25]);
+  state.moveFailure = "lost";
+  await confirm.click();
+  await expect(confirm).toHaveText("같은 요청 다시 시도");
+  await page.keyboard.press("Escape");
+  await page.locator("[data-detail-id]").first().click();
+  await panel.locator("summary").click();
+  await expect(panel.locator("[data-move-review]")).toContainText("간격 25분");
+  state.moveFailure = null;
+  await confirm.click();
+  await expect(page.locator("dialog")).toContainText("일정을 옮겼습니다");
+  expect(attempts[0].headers["idempotency-key"]).toBe(attempts[1].headers["idempotency-key"]);
+  expect(attempts.map((req) => req.body)).toEqual([
+    { start_at: "2030-06-04T04:00:00Z", buffer_minutes: 25 },
+    { start_at: "2030-06-04T04:00:00Z", buffer_minutes: 25 },
+  ]);
 });
 
 test("reschedule rejects old availability and reuses one key after an uncertain legacy move", async ({ page }) => {
@@ -2461,4 +2528,147 @@ test("reschedule response after navigation and logout cannot replace the new acc
   await expect(page.locator("dialog")).toHaveCount(0);
   await expect(page.locator("[data-view]")).not.toContainText("주간 보고");
   expect(attempts).toHaveLength(1);
+});
+
+async function quietSettings(page) {
+  const state = await mockApi(page);
+  const path = apiOrigin + "/v1/notify/preferences/notifications";
+  const previews = [];
+  const saves = [];
+  state.quiet = { start: "22:00", end: "07:00" };
+  await page.route(path, async (route) => {
+    const request = route.request();
+    if (request.method() === "OPTIONS") return route.fallback();
+    if (request.method() === "PUT") {
+      saves.push(request.postDataJSON());
+      state.quiet = saves.at(-1).quiet_hours;
+    }
+    if (state.prefsGate) await state.prefsGate;
+    return route.fulfill({ json: { quiet_hours: state.quiet, timezone: state.account.timezone } });
+  });
+  await page.route(path + "/preview", async (route) => {
+    const request = route.request();
+    if (request.method() === "OPTIONS") return route.fallback();
+    expect(request.method()).toBe("POST");
+    expect(request.headers().authorization).toBe("Bearer test-access");
+    const body = request.postDataJSON();
+    previews.push(body);
+    const json = {
+      view: "quiet_impact", from: "2030-06-01T00:00:00.000Z", to: "2030-07-01T00:00:00.000Z",
+      timezone: state.account.timezone, current: state.quiet, proposed: body.quiet_hours, total: 12,
+      current_matches: 4, proposed_matches: 7, added: 5, removed: 2, ...state.impact,
+    };
+    if (state.impactGate) await state.impactGate;
+    return route.fulfill(state.previewFailure || { json });
+  });
+  const form = page.locator("[data-notification-prefs]");
+  const open = async () => {
+    await page.goto("/");
+    await login(page);
+    await navigate(page, "settings");
+  };
+  return {
+    open, state, previews, saves, form, start: form.locator("[name=quiet_start]"), end: form.locator("[name=quiet_end]"),
+    preview: form.locator("[data-quiet-preview]"), result: form.locator("[data-quiet-impact]"),
+  };
+}
+
+test("quiet impact compares overnight hours without saving, handles removal and zero notifications", async ({ page }, testInfo) => {
+  const { open, state, previews, saves, form, start, end, preview, result } = await quietSettings(page);
+  await open();
+  await expect(start).toHaveValue("22:00");
+  await start.fill("20:00");
+  await end.fill("06:00");
+  expect(previews).toHaveLength(0);
+  await preview.press("Enter");
+  await expect(result).toContainText("새로 포함 5건");
+  await expect(result).toContainText("제외 2건");
+  await expect(result).toContainText("Asia/Seoul");
+  await expect(result).toContainText("현재 방해 금지4건");
+  await expect(result).toContainText("변경 후 방해 금지7건");
+  expect(previews).toEqual([{ quiet_hours: { start: "20:00", end: "06:00" } }]);
+  expect(saves).toHaveLength(0);
+  expect(state.calls.filter((call) => call.path.startsWith("/v1/notify/") && call.method !== "GET")).toHaveLength(0);
+  await page.clock.fastForward(5000);
+  await noPageOverflow(page);
+  await form.screenshot({ path: testInfo.outputPath("quiet-impact.png"), animations: "disabled" });
+  await page.locator("[data-theme-toggle]").first().click();
+  await form.screenshot({ path: testInfo.outputPath("quiet-impact-dark.png"), animations: "disabled" });
+  await form.locator("[data-quiet-clear]").click();
+  await expect(result).toBeEmpty();
+  state.impact = { proposed_matches: 0, removed: 4, added: 0 };
+  await preview.click();
+  await expect(result).toContainText("제외 4건");
+  expect(previews.at(-1)).toEqual({ quiet_hours: null });
+  state.impact = { total: 0, current_matches: 0, proposed_matches: 0, added: 0, removed: 0 };
+  await preview.click();
+  await expect(result).toContainText("비교할 Telegram 예약이 없습니다");
+  expect(saves).toHaveLength(0);
+  await form.locator("[type=submit]").click();
+  await expect.poll(() => saves).toEqual([{ quiet_hours: null }]);
+  await expect(result).toBeEmpty();
+});
+
+test("quiet impact validates input, keeps the draft through late loads and cancels stale comparisons", async ({ page }) => {
+  const { open, state, previews, saves, form, start, end, preview, result } = await quietSettings(page);
+  let loaded;
+  state.prefsGate = new Promise((resolve) => { loaded = resolve; });
+  await open();
+  await start.fill("20:00");
+  await preview.click();
+  await expect(result).toContainText("모두 입력");
+  await end.fill("20:00");
+  await preview.click();
+  await expect(result).toContainText("다른 시각");
+  expect(previews).toHaveLength(0);
+  await end.fill("06:00");
+  await end.focus();
+  loaded();
+  await expect(page.locator("[data-connect-telegram]")).toBeEnabled();
+  await expect(start).toHaveValue("20:00");
+  await expect(end).toHaveValue("06:00");
+  await expect(end).toBeFocused();
+  let release;
+  state.impactGate = new Promise((resolve) => { release = resolve; });
+  await preview.click();
+  await expect(preview).toBeDisabled();
+  await expect.poll(() => previews.length).toBe(1);
+  await end.fill("05:00");
+  await expect(result).toBeEmpty();
+  release();
+  for (const [status, error, message] of [[422, "quiet_preview_limit", "조회 한도"], [503, "quiet_preview_incomplete", "일부 예약"]]) {
+    state.previewFailure = { status, json: { error } };
+    await preview.click();
+    await expect(result).toContainText(message);
+  }
+  state.previewFailure = null;
+  state.impact = { total: 2 };
+  await preview.click();
+  await expect(result).toContainText("비교 결과를 확인할 수 없습니다");
+  await expect(form.locator("[type=submit]")).toBeEnabled();
+  expect(saves).toHaveLength(0);
+  await expect(end).toHaveValue("05:00");
+});
+
+test("quiet impact drops pending results and drafts after logout", async ({ page }) => {
+  const { open, state, previews, start, end, preview, result } = await quietSettings(page);
+  await open();
+  await expect(start).toHaveValue("22:00");
+  await start.fill("20:00");
+  await end.fill("06:00");
+  let release;
+  state.impactGate = new Promise((resolve) => { release = resolve; });
+  await preview.click();
+  await expect.poll(() => previews.length).toBe(1);
+  const logout = page.locator("[data-logout]");
+  if (!(await logout.isVisible())) await page.locator("button[data-menu-toggle]").first().click();
+  await logout.click();
+  await expect(page.locator("[data-login-form]")).toBeVisible();
+  state.quiet = { start: "21:00", end: "08:00" };
+  await login(page, "second@example.test");
+  await expect(start).toHaveValue("21:00");
+  release();
+  await expect(end).toHaveValue("08:00");
+  await expect(result).toBeEmpty();
+  await expect(preview).toBeEnabled();
 });

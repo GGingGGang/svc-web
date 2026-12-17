@@ -991,6 +991,77 @@ dialog.session-label-dialog {
   }
 }
 
+[data-notification-prefs] {
+  padding: 16px 0;
+  margin-top: 18px;
+  border-block: 1px solid var(--border);
+  color: var(--t-base);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+[data-notification-prefs] :is(h3, h4) { margin: 0; }
+[data-notification-prefs] p {
+  margin: 6px 0 12px;
+  color: var(--t-muted);
+  font-size: 13px;
+}
+[data-notification-prefs] .form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+[data-notification-prefs] :is(input, button) { min-width: 0; min-height: 44px; }
+[data-theme="dark"] [data-notification-prefs] .btn-primary { color: var(--t-inverse); }
+.quiet-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+[data-quiet-impact] { margin: 14px 0; font-size: 14px; }
+.quiet-comparison {
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--bg-muted);
+}
+.quiet-comparison p:last-child { margin-bottom: 0; }
+.quiet-comparison .quiet-counts + p {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--t-base);
+}
+.quiet-counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.quiet-counts div {
+  padding: 12px;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-size: 13px;
+}
+.quiet-counts div:last-child {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+.quiet-counts div:last-child strong { color: var(--primary); }
+.quiet-counts strong { font-size: 20px; }
+.quiet-counts progress {
+  width: 100%;
+  min-width: 0;
+  height: 9px;
+  accent-color: var(--t-muted);
+}
+.quiet-counts div:last-child progress { accent-color: var(--primary); }
+@media (max-width: 480px) {
+  [data-notification-prefs] .form-grid, .quiet-counts { gap: 8px; }
+  .quiet-counts div, .quiet-comparison { padding: 9px; }
+  .quiet-counts div { font-size: 12px; }
+  [data-notification-prefs] .btn { flex: 1 0 auto; padding-inline: 10px; }
+  [data-notification-prefs] [type=submit] { width: 100%; }
+}
+
 /* Free-time search */
 .availability {
   margin-bottom: 18px;
@@ -1026,7 +1097,7 @@ dialog.session-label-dialog {
 .availability form {
   display: grid;
   align-items: end;
-  grid-template-columns: 1.4fr 1.7fr 1fr 1fr 1fr auto;
+  grid-template-columns: minmax(155px,1.4fr) minmax(130px,1.7fr) repeat(4, minmax(0, 1fr)) auto;
   gap: 12px;
 }
 .availability :is(.field, input) { min-width: 0; }
@@ -1137,8 +1208,9 @@ dialog.session-label-dialog {
 }
 .availability li strong { display: block; font-size: 17px; }
 .availability li button:hover { border-color: var(--primary); }
-@media (max-width: 1240px) {
+@media (max-width: 1310px) {
   .availability form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .availability form > button { grid-column: 1 / -1; }
 }
 @media (max-width: 690px) {
   .availability { padding-inline: 14px; }
@@ -1295,12 +1367,13 @@ dialog.session-label-dialog {
 .move-schedule p:empty { margin: 0; }
 .move-schedule form {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) repeat(2, minmax(0, 1fr)) auto;
+  grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
   align-items: end;
   gap: 10px;
   margin-bottom: 14px;
 }
 .move-schedule :is(input, .field) { min-width: 0; }
+.move-schedule form > button { grid-column: 1 / -1; }
 .move-schedule :is(button, input) { min-height: 44px; }
 .move-schedule [data-move-options] {
   display: flex;
@@ -1329,7 +1402,7 @@ dialog.session-label-dialog {
 @media (max-width: 740px) {
   .move-schedule { padding-inline: 10px; }
   .move-schedule form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .move-schedule form > :is(:first-child, button) { grid-column: 1 / -1; }
+  .move-schedule form .field:is(:first-child, :nth-child(4)) { grid-column: 1 / -1; }
   .move-schedule button { width: 100%; }
   .move-schedule dl { grid-template-columns: 1fr; gap: 4px; font-size: 13px; }
   .move-schedule dd + dt, .move-schedule button + button { margin-top: 6px; }

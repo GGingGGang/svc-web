@@ -164,8 +164,8 @@ export class AuthClient {
     return this.sessionRequest("/account/planning");
   }
 
-  savePlanningDefaults({ start_time, end_time, duration_minutes, weekdays }) {
-    return this.sessionRequest("/account/planning", "PUT", { start_time, end_time, duration_minutes, weekdays });
+  savePlanningDefaults({ start_time, end_time, duration_minutes, weekdays, buffer_minutes }) {
+    return this.sessionRequest("/account/planning", "PUT", { start_time, end_time, duration_minutes, weekdays, buffer_minutes });
   }
 
   resetPlanningDefaults() {
@@ -320,8 +320,12 @@ export class ScheduleClient {
     return this.request(`/week-review?${query}`, { signal });
   }
 
-  availability({ date, timezone, start_time, end_time, duration_minutes, moving_id, moving_revision }, signal) {
+  availability({ date, timezone, start_time, end_time, duration_minutes, moving_id, moving_revision, buffer_minutes }, signal) {
     const query = new URLSearchParams({ date, timezone, start_time, end_time, duration_minutes });
+    if (buffer_minutes !== undefined) {
+      if (!Number.isInteger(buffer_minutes) || buffer_minutes < 0 || buffer_minutes > 120) throw new Error("Invalid schedule buffer");
+      query.set("buffer_minutes", buffer_minutes);
+    }
     if (moving_id !== undefined || moving_revision !== undefined) {
       if (!moving_id || !Number.isSafeInteger(moving_revision) || moving_revision < 1) throw new Error("Invalid moving schedule");
       query.set("moving_id", moving_id);
@@ -330,11 +334,12 @@ export class ScheduleClient {
     return this.request(`/availability?${query}`, { signal });
   }
 
-  reschedule(id, startAt, revision, key) {
+  reschedule(id, startAt, revision, key, bufferMinutes = 0) {
     if (!key || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid reschedule request");
+    if (!Number.isInteger(bufferMinutes) || bufferMinutes < 0 || bufferMinutes > 120) throw new Error("Invalid schedule buffer");
     return this.request(`/${encodeURIComponent(id)}/reschedule`, {
       method: "POST",
-      body: JSON.stringify({ start_at: startAt }),
+      body: JSON.stringify({ start_at: startAt, buffer_minutes: bufferMinutes || undefined }),
       headers: { "If-Match": `"${revision}"`, "Idempotency-Key": key },
     });
   }
@@ -453,11 +458,11 @@ export class NotifyClient {
     this.fetchImpl = fetchImpl;
     this.basePath = basePath.replace(/\/+$/, "");
   }
-  async request(path, { method = "GET", body, headers = {} } = {}) {
+  async request(path, { method = "GET", body, headers = {}, signal } = {}) {
     const token = this.authClient?.getAccessToken();
     const version = this.authClient?.sessionVersion;
     if (!token) throw new Error("로그인이 필요합니다.");
-    const send = (access) => this.fetchImpl(`${this.basePath}${path}`, { method, signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", Authorization: `Bearer ${access}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const send = (access) => this.fetchImpl(`${this.basePath}${path}`, { method, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000), headers: { Accept: "application/json", Authorization: `Bearer ${access}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     let response = await send(token);
     if (response.status === 401 && this.authClient.sessionVersion === version && this.authClient.hasSession()) {
       if (this.authClient.getAccessToken() === token) await this.authClient.refresh();
@@ -473,6 +478,11 @@ export class NotifyClient {
   setConsent(id, enabled) { return this.request(`/channels/${encodeURIComponent(id)}/consent`, { method: "PATCH", body: { enabled } }); }
   removeChannel(id) { return this.request(`/channels/${encodeURIComponent(id)}`, { method: "DELETE" }); }
   getPreferences() { return this.request("/preferences/notifications"); }
+  async previewPreferences({ quiet_hours }, signal) {
+    if (!validQuietHours(quiet_hours)) throw new Error("방해 금지 시작과 종료 시간을 확인하세요.");
+    const result = await this.request("/preferences/notifications/preview", { method: "POST", body: { quiet_hours }, signal });
+    return validateQuietImpact(result, quiet_hours);
+  }
   setPreferences(fields) { return this.request("/preferences/notifications", { method: "PUT", body: fields }); }
   sendTest(channel_id, idempotencyKey) { return this.request("/notifications/test", { method: "POST", body: { channel_id }, headers: { "Idempotency-Key": idempotencyKey } }); }
   history(from, to, scheduleId) {
@@ -487,6 +497,32 @@ export class NotifyClient {
     const result = await this.request(`/notifications?${query}`);
     return validateUpcoming(result, scheduleId, position);
   }
+}
+
+function validQuietHours(value) {
+  const time = (text) => typeof text === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text);
+  return value === null || (typeof value === "object" && Object.keys(value).length === 2
+    && time(value.start) && time(value.end) && value.start !== value.end);
+}
+
+function validateQuietImpact(result, requested) {
+  const invalid = () => { throw new Error("방해 금지 비교 결과를 확인할 수 없습니다.", { cause: "invalid_impact" }); };
+  const instant = (value) => {
+    if (typeof value !== "string" || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) invalid();
+    return Date.parse(value);
+  };
+  const same = (a, b) => a?.start === b?.start && a?.end === b?.end;
+  if (result?.view !== "quiet_impact" || !validQuietHours(result.current) || !validQuietHours(result.proposed)
+      || !same(result.proposed, requested) || instant(result.to) - instant(result.from) !== 30 * 86400000
+      || typeof result.timezone !== "string" || !result.timezone || /^[+-]/.test(result.timezone)) invalid();
+  try { new Intl.DateTimeFormat("ko-KR", { timeZone: result.timezone }); } catch { invalid(); }
+  const { total, current_matches: before, proposed_matches: after, added, removed } = result;
+  // The unchanged intersection is the same on both sides, including when quiet hours are disabled.
+  if (![total, before, after, added, removed].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= total)
+      || added > after || removed > before || added > total - before || before - removed !== after - added
+      || (result.current === null && before !== 0) || (result.proposed === null && after !== 0)
+      || (same(result.current, result.proposed) && (added || removed))) invalid();
+  return result;
 }
 
 // Old notify versions may return a successful history response for an unfamiliar view.

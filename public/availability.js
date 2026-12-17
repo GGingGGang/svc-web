@@ -57,6 +57,7 @@ function describeWeekdays(days) {
 export function validHours(value) {
   const time = (text) => typeof text === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text);
   return time(value?.start_time) && time(value.end_time) && Number.isInteger(value.duration_minutes)
+    && (value.buffer_minutes === undefined || (Number.isInteger(value.buffer_minutes) && value.buffer_minutes >= 0 && value.buffer_minutes <= 120))
     && value.duration_minutes >= 1 && value.duration_minutes <= Math.min(720, minutes(value.end_time) - minutes(value.start_time));
 }
 
@@ -151,13 +152,15 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
       <label class="field">조회 시작<input class="input" type="time" name="start_time" required></label>
       <label class="field">조회 종료<input class="input" type="time" name="end_time" required></label>
       <label class="field">필요한 시간 (분)<input class="input" type="number" name="duration_minutes" min="1" max="720" required></label>
+      <label class="field">일정 간격 (분)<input class="input" type="number" name="buffer_minutes" value="0" min="0" max="120" required aria-describedby="availability-gap"></label>
       <button type="submit" class="btn btn-primary">조회하기</button>
     </form>
+    <p class="muted" id="availability-gap">다른 시간 지정 일정 앞뒤로 비워 둘 시간입니다. 0~120분까지 정할 수 있습니다.</p>
     <div class="planning-defaults">
       <button type="button" data-plan-toggle aria-expanded="false" aria-controls="planning-actions">내 기본 시간</button>
       <span data-plan-summary></span>
       <div id="planning-actions" hidden>
-        <p>조회 시작·종료, 필요한 시간과 선호 요일을 계정에 저장합니다. 직접 선택한 날짜와 시간대는 유지합니다.</p>
+        <p>조회 시작·종료, 필요한 시간, 일정 간격과 선호 요일을 계정에 저장합니다. 직접 선택한 날짜와 시간대는 유지합니다.</p>
         <fieldset class="planning-weekdays">
           <legend>처음 제안할 요일</legend>
           <div class="planning-days"></div>
@@ -230,12 +233,19 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
   const applyHours = (value) => {
     reset();
     for (const field of Object.keys(defaultHours)) form.elements[field].value = value[field];
+    form.elements.buffer_minutes.value = value.buffer_minutes ?? 0;
   };
   const updatePreferences = async (action) => {
     if (defaultRequest || !panel.isConnected || !isCurrent()) return;
     const fields = Object.fromEntries(new FormData(form));
     fields.duration_minutes = Number(fields.duration_minutes);
+    fields.buffer_minutes = form.elements.buffer_minutes.valueAsNumber;
     fields.weekdays = allDays.filter((day) => dayButtons[day - 1].getAttribute("aria-pressed") === "true");
+    if (action === "save" && !form.elements.buffer_minutes.checkValidity()) {
+      feedback.textContent = "일정 간격은 0분부터 120분 사이의 정수로 입력하세요.";
+      form.elements.buffer_minutes.focus();
+      return;
+    }
     if (action === "save" && !fields.weekdays.length) {
       feedback.textContent = "요일을 하나 이상 선택하세요.";
       dayButtons[0].focus();
@@ -245,7 +255,7 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
       feedback.textContent = "조회 구간 안에 필요한 시간(1~720분)이 들어가도록 입력하세요.";
       return;
     }
-    if (action === "reset" && !confirm("다른 기기에도 적용되는 기본 시간을 매일 09:00~18:00, 60분으로 초기화할까요?")) return;
+    if (action === "reset" && !confirm("다른 기기에도 적용되는 기본 시간을 매일 09:00~18:00, 60분, 간격 0분으로 초기화할까요?")) return;
     defaultRequest = true;
     apply.disabled = save.disabled = restore.disabled = weekdayInputs.disabled = true;
     feedback.textContent = action === "load" ? "기본 시간을 불러오는 중…" : "기본 시간을 저장하는 중…";
@@ -259,17 +269,19 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
       clock(value.timezone);
       const expected = action === "reset" ? defaultHours : fields;
       if (action !== "load" && (Object.keys(defaultHours).some((key) => value[key] !== expected[key])
+          || (value.buffer_minutes ?? 0) !== (expected.buffer_minutes ?? 0)
           || days.join() !== (expected.weekdays || allDays).join())) throw new Error("unexpected_defaults");
       preferences = { ...value, weekdays: days };
       selectDays(days);
       summary.textContent = `${describeWeekdays(days)} · ${value.start_time} – ${value.end_time} · ${value.duration_minutes}분`;
+      if (value.buffer_minutes) summary.textContent += ` · 간격 ${value.buffer_minutes}분`;
       if (action === "load" && !touched && !pending && panel.open) {
         // An explicit date from the dashboard must not advance to tomorrow.
         if (dateSelected) applyHours(value);
         else {
           const defaults = initialWindow(timezone, Date.now(), value);
           form.elements.date.value = defaults.date;
-          applyHours(defaults);
+          applyHours({ ...defaults, buffer_minutes: value.buffer_minutes });
         }
       }
       feedback.textContent = action === "load" ? "" : action === "reset"
@@ -330,6 +342,8 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
     reset();
     const query = Object.fromEntries(new FormData(form));
     query.duration_minutes = Number(query.duration_minutes);
+    if (form.elements.buffer_minutes.valueAsNumber === 0) delete query.buffer_minutes;
+    else query.buffer_minutes = form.elements.buffer_minutes.valueAsNumber;
     query.timezone = query.timezone.trim();
     if (!query.timezone || /^[+-]/.test(query.timezone)) return invalid("timezone", "도시의 시간대를 선택하세요.");
     try { clock(query.timezone); }
@@ -348,7 +362,7 @@ export function availabilityPanel({ timezone, zones, schedules, auth, isCurrent,
       if (!current()) return;
       const slots = checkedSlots(payload, query);
       message.textContent = slots.length
-        ? `${query.date} · ${query.timezone} · ${query.duration_minutes}분 일정 ${slots.length}개 추천\n구간별 첫 시작 시각입니다. 선택하면 일정 초안이 열립니다.`
+        ? `${query.date} · ${query.timezone} · ${query.duration_minutes}분 일정 ${slots.length}개 추천${query.buffer_minutes ? " · 간격 " + query.buffer_minutes + "분" : ""}\n구간별 첫 시작 시각입니다. 선택하면 일정 초안이 열립니다.`
         : "조건에 맞는 빈 시간이 없습니다. 조회 범위를 넓히거나 필요한 시간을 줄여 보세요.";
       for (const slot of slots) list.append(slotRow(slot, (draft) => {
         if (panel.open && panel.isConnected && isCurrent()) choose(draft);

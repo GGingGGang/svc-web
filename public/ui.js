@@ -443,11 +443,148 @@ function historyView(state) {
   ).join("") || "<li>최근 알림 이력이 없습니다.</li>"}</ul>`;
 }
 
+function quietImpactMarkup(result) {
+  const { total, timezone, added, removed } = result;
+  const date = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: timezone, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+  const comparison = (label, hours, matches) => `
+    <div><span>${label}</span><strong>${matches.toLocaleString("ko-KR")}건</strong>
+      <progress max="${total || 1}" value="${matches}" aria-hidden="true"></progress>
+      <span>${hours ? hours.start + " – " + hours.end : "방해 금지 해제"}</span></div>`;
+  return `<section class="quiet-comparison" aria-label="저장 전 방해 금지 비교">
+    <h4>향후 30일 · Telegram 예약 ${total.toLocaleString("ko-KR")}건</h4>
+    <p>${date.format(Date.parse(result.from))} – ${date.format(Date.parse(result.to))} · ${escapeHtml(timezone)}</p>
+    <div class="quiet-counts">
+      ${comparison("현재 방해 금지", result.current, result.current_matches)}
+      ${comparison("변경 후 방해 금지", result.proposed, result.proposed_matches)}
+    </div>
+    <p>${total === 0 ? "비교할 Telegram 예약이 없습니다." :
+      `새로 포함 <b>${added.toLocaleString("ko-KR")}건</b> · 제외 <b>${removed.toLocaleString("ko-KR")}건</b>`}</p>
+    <p>예약 시각이 방해 금지 시간에 드는지만 비교합니다. 채널 연결 상태나 실제 수신 여부는 반영하지 않습니다.</p>
+  </section>`;
+}
+
+function createQuietEditor({ notifications, isCurrent, saved, notify }) {
+  const form = document.createElement("form");
+  form.dataset.notificationPrefs = "";
+  form.innerHTML = `
+    <h3>방해 금지 시간</h3>
+    <p data-quiet-zone></p>
+    <div class="form-grid">
+      <label class="field">시작<input class="input" type="time" name="quiet_start"></label>
+      <label class="field">종료<input class="input" type="time" name="quiet_end"></label>
+    </div>
+    <p>두 시간을 모두 비우고 저장하면 방해 금지가 해제됩니다.</p>
+    <div class="quiet-actions">
+      <button class="btn btn-secondary" type="button" data-quiet-preview>저장 전 영향 비교</button>
+      <button class="btn btn-secondary" type="button" data-quiet-clear>시간 비우기</button>
+    </div>
+    <div role="status" aria-live="polite" data-quiet-impact></div>
+    <button class="btn btn-primary" type="submit">방해 금지 저장</button>`;
+  const start = form.elements.quiet_start;
+  const end = form.elements.quiet_end;
+  const compare = form.querySelector("[data-quiet-preview]");
+  const clear = form.querySelector("[data-quiet-clear]");
+  const save = form.querySelector("[type=submit]");
+  const result = form.querySelector("[data-quiet-impact]");
+  let dirty = false;
+  let baseline;
+  let pending;
+  let saving = false;
+  const invalidate = () => {
+    pending?.abort();
+    pending = null;
+    result.replaceChildren();
+    compare.disabled = saving;
+    compare.textContent = "저장 전 영향 비교";
+  };
+  const change = () => {
+    dirty = true;
+    invalidate();
+  };
+  form.addEventListener("input", change);
+  form.addEventListener("change", change);
+  clear.addEventListener("click", () => {
+    start.value = end.value = "";
+    change();
+    compare.focus();
+  });
+  const read = () => {
+    if (!form.reportValidity()) return;
+    if (start.value && end.value && start.value !== end.value) {
+      return { quiet_hours: { start: start.value, end: end.value } };
+    }
+    if (!start.value && !end.value) return { quiet_hours: null };
+    result.textContent = start.value === end.value ? "시작과 종료를 다른 시각으로 설정하세요." : "시작과 종료를 모두 입력하거나 모두 비워 주세요.";
+    (start.value ? end : start).focus();
+  };
+  compare.addEventListener("click", async () => {
+    if (pending || saving || !isCurrent()) return;
+    const fields = read();
+    if (!fields) return;
+    const request = new AbortController();
+    pending = request;
+    compare.disabled = true;
+    const current = () => isCurrent() && pending === request;
+    result.textContent = "향후 30일의 예약 시각을 비교하고 있습니다.";
+    try {
+      const preview = await notifications.previewPreferences(fields, request.signal);
+      if (!current()) return;
+      result.innerHTML = quietImpactMarkup(preview);
+    } catch (error) {
+      if (!current()) return;
+      result.textContent = error.code === "quiet_preview_limit" ? "예약 시각이 조회 한도를 넘어 비교할 수 없습니다."
+        : error.code === "quiet_preview_incomplete" ? "일부 예약 시각을 확인할 수 없습니다. 잠시 후 다시 시도하세요."
+        : error.cause === "invalid_impact" ? error.message : "방해 금지 설정을 비교하지 못했습니다. 다시 시도하세요.";
+      compare.textContent = "다시 비교";
+    } finally {
+      if (current()) {
+        pending = null;
+        compare.disabled = false;
+      }
+    }
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (saving || !isCurrent()) return;
+    invalidate();
+    const fields = read();
+    if (!fields) return;
+    saving = true;
+    for (const control of form.elements) control.disabled = true;
+    save.textContent = "저장 중…";
+    try {
+      const preferences = await notifications.setPreferences(fields);
+      if (!isCurrent()) return;
+      dirty = false;
+      notify("방해 금지 시간을 저장했습니다.");
+      saved(preferences);
+    } catch {
+      if (isCurrent()) notify("방해 금지 시간을 저장하지 못했습니다. 다시 시도하세요.", true);
+    } finally {
+      saving = false;
+      for (const control of form.elements) control.disabled = false;
+      save.textContent = "방해 금지 저장";
+    }
+  });
+  const sync = (prefs, timezone) => {
+    const next = JSON.stringify([prefs?.quiet_hours?.start, prefs?.quiet_hours?.end, timezone]);
+    if (baseline !== next) invalidate();
+    baseline = next;
+    if (!dirty && !saving && !start.validity.badInput && !end.validity.badInput) {
+      start.value = prefs?.quiet_hours?.start || "";
+      end.value = prefs?.quiet_hours?.end || "";
+    }
+    form.querySelector("[data-quiet-zone]").textContent = timezone ? "계정 시간대 · " + timezone : "계정 시간대를 확인하고 있습니다.";
+  };
+  return { form, sync, invalidate };
+}
+
 function notificationSettingsView(state) {
   const channels = state.channelsLoading ? loadingMarkup() : state.channelsError ? `<p class="alert error" role="alert">${escapeHtml(state.channelsError)}</p>` : `<ul class="schedule-list">${state.channels.map((channel) => `<li class="schedule-item"><div><strong>Telegram ${channel.verified ? "연결됨" : "인증 대기"}</strong><p>${escapeHtml(channel.masked_destination || "목적지 비공개")} · 동의 ${channel.consent ? "사용" : "중지"}</p></div>${channel.verified ? `<button class="btn btn-secondary" data-consent-id="${escapeHtml(channel.id)}" data-consent="${!channel.consent}">${channel.consent ? "알림 중지" : "알림 동의"}</button> <button class="btn btn-secondary" data-test-channel="${escapeHtml(channel.id)}">테스트 알림</button> <button class="btn btn-secondary" data-remove-channel="${escapeHtml(channel.id)}">연결 해제</button>` : ""}</li>`).join("") || "<li>연결된 알림 채널이 없습니다.</li>"}</ul>`;
-  const preferences = state.notificationPrefs || {};
   const upcoming = state.notificationHistoryWindow === "upcoming";
-  return `<section class="card form-card"><h2>알림 설정</h2><p>알림을 보내려면 채널 연결과 별도 동의가 필요합니다. 연결만으로 예약 알림이 전송되지는 않습니다.</p>${state.notifyCapabilities?.channels?.telegram?.available ? "" : "<p class=\"alert info\">Telegram 알림 채널이 현재 비활성화되어 있습니다.</p>"}<button class="btn btn-secondary" type="button" data-connect-telegram ${state.notifyCapabilities?.channels?.telegram?.available ? "" : "disabled"}>Telegram 연결</button>${state.telegramVerificationUrl ? `<p>Telegram에서 ${new Date(state.telegramVerificationExpiresAt).toLocaleTimeString("ko-KR")}까지 연결을 완료하세요. <a href="${escapeHtml(state.telegramVerificationUrl)}" target="_blank" rel="noopener noreferrer">Telegram 인증 열기</a></p>` : ""}<button class="btn btn-secondary" type="button" data-refresh-notifications>새로고침</button>${channels}<form data-notification-prefs><h3>방해 금지 시간</h3><div class="form-grid"><label class="field"><span>시작</span><input class="input" type="time" name="quiet_start" value="${escapeHtml(preferences.quiet_hours?.start || "")}"></label><label class="field"><span>종료</span><input class="input" type="time" name="quiet_end" value="${escapeHtml(preferences.quiet_hours?.end || "")}"></label></div><p>시간대: ${escapeHtml(preferences.timezone || state.account?.timezone || getBrowserTimezone())}</p><button class="btn btn-secondary" type="submit">방해 금지 저장</button></form>
+  return `<section class="card form-card"><h2>알림 설정</h2><p>알림을 보내려면 채널 연결과 별도 동의가 필요합니다. 연결만으로 예약 알림이 전송되지는 않습니다.</p>${state.notifyCapabilities?.channels?.telegram?.available ? "" : "<p class=\"alert info\">Telegram 알림 채널이 현재 비활성화되어 있습니다.</p>"}<button class="btn btn-secondary" type="button" data-connect-telegram ${state.notifyCapabilities?.channels?.telegram?.available ? "" : "disabled"}>Telegram 연결</button>${state.telegramVerificationUrl ? `<p>Telegram에서 ${new Date(state.telegramVerificationExpiresAt).toLocaleTimeString("ko-KR")}까지 연결을 완료하세요. <a href="${escapeHtml(state.telegramVerificationUrl)}" target="_blank" rel="noopener noreferrer">Telegram 인증 열기</a></p>` : ""}<button class="btn btn-secondary" type="button" data-refresh-notifications>새로고침</button>${channels}<div data-quiet-slot></div>
     <h3>알림 기록과 예정</h3>
     <div class="form-actions history-tabs" aria-label="알림 조회 기간">
       <button class="btn btn-secondary" type="button" data-history-window="recent" aria-pressed="${!upcoming}">최근 30일</button>
@@ -649,8 +786,14 @@ function init() {
     openingSlot = true;
     location.hash = "#create";
   };
+  let quietEditor;
   const render = () => {
     const route = currentRoute();
+    const quietFocus = quietEditor?.form.contains(document.activeElement) ? document.activeElement : null;
+    if (route !== "settings" && quietEditor) {
+      quietEditor.invalidate();
+      quietEditor = null;
+    }
     if (weekPanel && (route !== "dashboard" || weekPanel.timezone !== displayTimezone)) {
       weekPanel.destroy();
       weekPanel = null;
@@ -811,14 +954,23 @@ function init() {
       try { const channelId = button.dataset.testChannel; let key = state.testNotificationKeys.get(channelId); if (!key) { key = crypto.randomUUID(); state.testNotificationKeys.set(channelId, key); } const result = await notifications.sendTest(channelId, key); if (sessionVersion !== auth.sessionVersion || application.hidden) return; state.testNotificationKeys.delete(channelId); notify(`테스트 알림 요청 상태: ${result.status || "unknown"}`); await loadNotifications(); }
       catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { button.disabled = false; notify(error.status === 429 ? "잠시 뒤 다시 테스트해 주세요." : error.message, true); } }
     }));
-    view.querySelector("[data-notification-prefs]")?.addEventListener("submit", async (event) => {
-      event.preventDefault(); const form = event.currentTarget; const sessionVersion = auth.sessionVersion;
-      const start = form.elements.quiet_start.value; const end = form.elements.quiet_end.value;
-      if (Boolean(start) !== Boolean(end)) return notify("방해 금지 시작과 종료 시간을 모두 입력하세요.", true);
-      setBusy(form, true, "저장 중…");
-      try { await notifications.setPreferences({ quiet_hours: start ? { start, end } : null }); if (sessionVersion !== auth.sessionVersion || application.hidden) return; setBusy(form, false); notify("방해 금지 시간을 저장했습니다."); await loadNotifications(); }
-      catch (error) { if (sessionVersion === auth.sessionVersion && !application.hidden) { setBusy(form, false); notify(error.message, true); } }
-    });
+    if (route === "settings") {
+      const version = auth.sessionVersion;
+      if (!quietEditor) {
+        const editor = createQuietEditor({
+          notifications, notify,
+          isCurrent: () => quietEditor === editor && version === auth.sessionVersion && !application.hidden && currentRoute() === "settings",
+          saved: (preferences) => {
+            state.notificationPrefs = preferences;
+            void loadNotifications();
+          },
+        });
+        quietEditor = editor;
+      }
+      view.querySelector("[data-quiet-slot]").replaceWith(quietEditor.form);
+      quietEditor.sync(state.notificationPrefs, state.account?.timezone || state.notificationPrefs?.timezone);
+      quietFocus?.focus({ preventScroll: true });
+    }
     view.querySelector("[data-request-verification]")?.addEventListener("click", async (event) => {
       const button = event.currentTarget;
       const sessionVersion = auth.sessionVersion;
@@ -1027,6 +1179,8 @@ function init() {
   let channelRequest = 0;
   let historyRequest = 0;
   const clearPrivateState = () => {
+    quietEditor?.invalidate();
+    quietEditor = null;
     moveOperations.clear();
     weekPanel?.destroy();
     weekPanel = null;

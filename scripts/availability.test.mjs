@@ -53,6 +53,7 @@ test("personal hours preserve a precise start, adjust for today, and reject a ma
   assert.deepEqual(at("11:31"), { ...hours, timezone: "UTC", date: "2031-01-01" });
   for (const bad of [
     { duration_minutes: 0 }, { duration_minutes: "30" }, { duration_minutes: 236 },
+    { buffer_minutes: -1 }, { buffer_minutes: 121 }, { buffer_minutes: "15" }, { buffer_minutes: null },
     { start_time: "8:05" }, { start_time: "12:00" }, { end_time: "23:60" }, { start_time: null },
   ]) {
     assert.equal(validHours({ ...hours, ...bad }), false);
